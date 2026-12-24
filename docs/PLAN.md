@@ -31,16 +31,20 @@ around WebView2, with a React 19 + antd 6 front end compiled into the exe
 ## Architecture
 
 ```
-windhawk-ui.exe (Tauri/wry, STA UI thread)
-  GetProcAddress("CreateWebViewEnvironmentWithOptionsInternal")   <- hooked
-    +- wrap the environment-completed handler
-         +- environment vtable [3] / [21] wrapped (controller creation)
-              +- controller-completed handler -> get_CoreWebView2
-                   +- AddScriptToExecuteOnDocumentCreated(engine.js)
-                   +- add_WebMessageReceived(bridge)
+windhawk-ui.exe (Tauri/wry)
+  2.0.0-beta.1+ (preferred):
+    WhUiExtensionRegister(engine.js, handler) -> windhawkExtension port in page
+    dedicated dispatch thread (HWND_MESSAGE) handles messages, replies & settings
+  older builds (fallback):
+    GetProcAddress("CreateWebViewEnvironmentWithOptionsInternal") <- hooked
+      +- wrap the environment-completed handler
+           +- environment vtable [3] / [21] wrapped (controller creation)
+                +- controller-completed handler -> get_CoreWebView2
+                     +- AddScriptToExecuteOnDocumentCreated(engine.js)
+                     +- add_WebMessageReceived(bridge)
   settings (Wh_GetStringSetting) + Wh_ModSettingsChanged
   worker threads: WinHTTP requests; results marshalled back with PostMessage
-  saver thread: debounced cache persistence (the UI thread never serializes it)
+  saver thread: debounced cache persistence (the dispatch thread never serializes it)
 ```
 
 * The page cannot reach translation APIs — its CSP `connect-src` blocks them —
@@ -199,7 +203,16 @@ root instead of the real installation. README.md has the command table.
 
 ## Unload policy
 
-Unload happens only after WebView2 has released everything it was given.
+Unload happens only after every callback path into this image has stopped.
+
+In UI extension mode (Windhawk 2.0.0-beta.1+), `Wh_ModBeforeUninit` stops the
+HTTP workers and cache saver (`INFINITE` joins), calls `WhUiExtensionUnregister`
+(which raises `close` in the page to restore the DOM and blocks until any
+running message handler returns), drains and destroys the dispatch window on
+the dedicated pump thread, and joins that pump thread with `INFINITE`.
+
+In the legacy WebView2 hook mode, unload happens only after WebView2 has
+released everything it was given.
 
 `Wh_ModBeforeUninit` runs on Windhawk's engine thread. It stops the HTTP
 workers and the cache saver (both joined with `INFINITE`), posts a teardown
