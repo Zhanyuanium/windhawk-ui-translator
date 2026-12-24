@@ -75,10 +75,10 @@ cmdkey /generic:windhawk-ui-translator /user:translator /pass:<your key>
 
 ## Install
 
-Requires Windhawk 2.0.0-alpha.8 (the Tauri UI). Enable the mod while the UI is
-closed, or restart `windhawk-ui.exe` afterwards — in a running process the
-WebView2 environment already exists, and the mod can only hook its creation.
-Restarting only the tray icon is not enough.
+Requires Windhawk 2.0.0-beta.1 or newer (the Tauri UI with the exported UI
+extension channel). Because the mod registers directly through Windhawk's UI
+extension channel, it works immediately even when enabled or reloaded while the
+UI is already running and after page reloads.
 
 ```powershell
 # compile and install from the repository source

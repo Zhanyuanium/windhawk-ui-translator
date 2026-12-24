@@ -13,9 +13,11 @@ changelogs have none — every mod is read in English.
 
 ## Target
 
-Windhawk 2.0.0-alpha.8. Its UI is `windhawk-ui.exe`: a Tauri 3 (alpha) shell
+Windhawk 2.0.0-beta.1 and newer. Its UI is `windhawk-ui.exe`: a Tauri shell
 around WebView2, with a React 19 + antd 6 front end compiled into the exe
-(brotli). `windhawk.exe` is only the tray/launcher and hosts no webview.
+(brotli), exporting the UI extension channel (`WhUiExtensionRegister`,
+`WhUiExtensionPostMessage`, `WhUiExtensionUnregister`). `windhawk.exe` is only
+the tray/launcher and hosts no webview.
 
 ## Verified facts the design depends on
 
@@ -31,16 +33,13 @@ around WebView2, with a React 19 + antd 6 front end compiled into the exe
 ## Architecture
 
 ```
-windhawk-ui.exe (Tauri/wry, STA UI thread)
-  GetProcAddress("CreateWebViewEnvironmentWithOptionsInternal")   <- hooked
-    +- wrap the environment-completed handler
-         +- environment vtable [3] / [21] wrapped (controller creation)
-              +- controller-completed handler -> get_CoreWebView2
-                   +- AddScriptToExecuteOnDocumentCreated(engine.js)
-                   +- add_WebMessageReceived(bridge)
+windhawk-ui.exe (Tauri/wry, 2.0.0-beta.1+)
+  WhUiExtensionRegister(engine.js, handler) -> windhawkExtension port in page
+  handler thread (shared by Windhawk) -> PostMessage to dedicated dispatch thread
+  dedicated dispatch thread (HWND_MESSAGE) -> P1HandleMessage, HTTP replies, settings push
   settings (Wh_GetStringSetting) + Wh_ModSettingsChanged
   worker threads: WinHTTP requests; results marshalled back with PostMessage
-  saver thread: debounced cache persistence (the UI thread never serializes it)
+  saver thread: debounced cache persistence (the dispatch thread never serializes it)
 ```
 
 * The page cannot reach translation APIs — its CSP `connect-src` blocks them —
@@ -199,34 +198,19 @@ root instead of the real installation. README.md has the command table.
 
 ## Unload policy
 
-Unload happens only after WebView2 has released everything it was given.
+Unload happens only after every callback path and worker thread in this image
+has stopped.
 
-`Wh_ModBeforeUninit` runs on Windhawk's engine thread. It stops the HTTP
-workers and the cache saver (both joined with `INFINITE`), posts a teardown
-request to the message-only window on the WebView2 UI thread, and waits on an
-event. On the UI thread the handler tells the page to restore its text,
-removes the document-created script and event handlers, restores the
-environment vtable and releases the webview reference. The event is signalled
-once cleanup completes and both counters — wrappers handed to WebView2 and
-held `AddScript` references — reach zero; the decrement may happen on any
-thread. The UI thread keeps running Tauri's message loop while the engine
-thread waits, so completions arrive without a nested pump.
-A final blocking `SendMessageW` destroys the dispatch window and unregisters
-its class; it returns after the UI thread came back through its own message
-loop, and the module's entry points never pump messages, so it cannot be
-inside one when that happens.
-
-Failures come in two classes. A failed cleanup step — a worker or cache saver
-join, the window destroy, the class unregister — blocks the unload rather than
-letting the image go while its code may still be reachable. A wrapper released
-on a non-UI thread is different: the counters show the tracked references were
-released, but not that the function running the last `Release` has returned,
-and waiting forever would block Windhawk's engine thread. After the wait the
-mod therefore sleeps out a 2 s grace from that last off-thread release, then
-continues with a `DEFECT` log. This is an accepted residual race: a thread
-paused longer than the window could still resume into unmapped code. The wait
-before the grace has no deadline, so a completion that never fires, a stalled
-worker or UI thread, or a failed cleanup step still leaves the unload waiting.
+`Wh_ModBeforeUninit` runs on Windhawk's engine thread. It sets the lifecycle to
+`Stopping`, waits for any in-flight dispatch-window creation, stops the HTTP
+workers and cache saver (`INFINITE` joins), and calls
+`WhUiExtensionUnregister` (which raises `close` in the page to restore the DOM
+and blocks until any running message handler returns). A blocking
+`SendMessageW` then drains any remaining queued replies/messages, destroys the
+dispatch window, unregisters its class and posts `WM_QUIT` on the dispatch
+thread, followed by an `INFINITE` join on that thread. Any failed join or
+window/class teardown calls `P1BlockUnload` rather than letting the image be
+unmapped while its code may still be reachable.
 
 There is no self-pin: the mod never takes a loader reference to stay resident.
 

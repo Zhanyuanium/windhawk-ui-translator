@@ -3097,6 +3097,87 @@ async function portugueseTargetCase() {
 }
 
 // ---------------------------------------------------------------------------
+// extension: Windhawk UI extension channel preference and port close teardown
+// ---------------------------------------------------------------------------
+async function extensionChannelCase() {
+  const env = mount(JSDOM, { html: fixture.all(), extensionChannel: true });
+  await env.wait(1800);
+  const { doc } = env;
+
+  const name = doc.getElementById('tile-name');
+  const prose = doc.getElementById('details-body');
+  const clone = prose ? prose.previousElementSibling : null;
+  const api = env.api();
+
+  env.check('extension: translates through windhawkExtension', env.hasCJK(env.text(name)), env.text(name));
+  env.check(
+    'extension: prefers windhawkExtension over chrome.webview',
+    env.webviewPosts.length === 0,
+    env.webviewPosts.join(' | ')
+  );
+  env.check(
+    'extension: prose clone rendered',
+    !!clone && clone.getAttribute('data-wh-clone') === '1',
+    clone && clone.outerHTML
+  );
+  env.check(
+    'extension: registers both message and close listeners',
+    env.listenerCounts().message === 1 && env.listenerCounts().close === 1,
+    JSON.stringify(env.listenerCounts())
+  );
+
+  // Closing the extension port triggers teardown synchronously and detaches
+  // both listeners.
+  env.closePort();
+  env.check('extension: close restores swapped text', env.text(name) === 'Better Dialogs', env.text(name));
+  env.check('extension: close removes prose clones', !doc.querySelector('[data-wh-clone="1"]'));
+  env.check('extension: close removes public handle', env.api() === undefined, String(env.api()));
+  env.check('extension: close removes injected style', !doc.getElementById('whtr-style'));
+  env.check(
+    'extension: close detaches both listeners',
+    env.listenerCounts().message === 0 && env.listenerCounts().close === 0,
+    JSON.stringify(env.listenerCounts())
+  );
+  env.check('extension: close sends nothing afterwards', env.postTeardown.length === 0, env.postTeardown.join(' | '));
+
+  // Hot reload in the same document runs the script again with a fresh port.
+  env.reinject();
+  await env.waitFor(
+    () => {
+      const revived = env.api();
+      return !!revived && revived !== api && revived.stats().translated > 0 && env.hasCJK(env.text(name));
+    },
+    4000
+  );
+  const revived = env.api();
+  env.check(
+    'extension: hot reload replaces dead engine',
+    !!revived && revived !== api && revived.__engine.alive() === true,
+    String(revived && revived.version)
+  );
+  env.check('extension: hot reload translates again', env.hasCJK(env.text(name)), env.text(name));
+  env.check(
+    'extension: hot reload still uses windhawkExtension',
+    env.webviewPosts.length === 0,
+    env.webviewPosts.join(' | ')
+  );
+  env.check('extension: no engine problems logged', env.problems.length === 0, env.problems.join(' | '));
+  env.report();
+  env.window.close();
+
+  // Without windhawkExtension, the engine stays idle and never falls back to
+  // window.chrome.webview.
+  const noExt = mount(JSDOM, { html: fixture.all(), webviewOnly: true });
+  await noExt.wait(300);
+  noExt.check('extension: idle without windhawkExtension', noExt.api() === undefined, String(noExt.api()));
+  noExt.check('extension: no style injected without windhawkExtension', !noExt.doc.getElementById('whtr-style'));
+  noExt.check('extension: never posts to chrome.webview', noExt.webviewPosts.length === 0, noExt.webviewPosts.join(' | '));
+  noExt.window.close();
+
+  return counts(env, noExt);
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 const CASES = [
@@ -3108,6 +3189,7 @@ const CASES = [
   ['llm: OpenAI-compatible provider', llmCase],
   ['cache: mod-owned cache through the channel', cacheCase],
   ['teardown: restore and silence', teardownCase],
+  ['extension: UI extension channel and close teardown', extensionChannelCase],
   ['claim: claim rules and hidden copies', claimCase],
   ['updates: update wizard and changelog dialog', updateSurfacesCase],
   ['detached: a reply that lands while its host is out of the document', detachedReplyCase],

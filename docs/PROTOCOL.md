@@ -1,9 +1,10 @@
 # Mod ↔ page protocol (v2)
 
-Transport: WebView2 web messages. JavaScript posts **strings** via
-`window.chrome.webview.postMessage(...)`; the mod reads them with
-`TryGetWebMessageAsString` and answers with `PostWebMessageAsString`. No JSON
-on the C++ side; every message is one string with fields separated by `U+001F`
+Transport: Windhawk 2.0's UI extension channel (`WhUiExtensionRegister` /
+`WhUiExtensionPostMessage` / `WhUiExtensionUnregister` exported by
+`windhawk-ui.exe`, paired with the wrapper-scoped `windhawkExtension`
+`EventTarget` port in the page). Both sides exchange **strings**. No JSON on
+the C++ side; every message is one string with fields separated by `U+001F`
 (`\x1f`). The **last field may contain `\x1f`** (HTTP bodies, settings JSON,
 translations), so parsers must split with a field limit, never greedily.
 
@@ -104,21 +105,18 @@ store and refreshed on every push; the page uses it only when `targetLang` is
 
 The API key is never part of this payload.
 
-### `teardown` — the mod is being unloaded
+### Port `close` / `teardown` — the mod is being unloaded
 
-```
-whtr1 \x1f teardown
-```
-
-Sent once, on the UI thread, before the mod removes its handlers. The page
-must run its disable path (restore all original text, disconnect observers,
-stop timers) and must not reply: nothing of the mod may be called afterwards.
+On unload, `WhUiExtensionUnregister` closes the `windhawkExtension` port and
+raises its `close` event in the page (the page also accepts a `whtr1 \x1f
+teardown` message for completeness). The page must run its disable path
+(restore all original text, disconnect observers, stop timers, remove its
+handle) and must not send anything more to the mod afterwards.
 
 ## Rules
 
-* Unknown kinds, malformed messages and oversized payloads are logged once and
-  never throw across the COM boundary.
-* Every reply is sent on the WebView2 UI thread.
+* Unknown kinds, malformed messages and oversized payloads are logged once.
+* Every reply is sent from the mod's dedicated dispatch thread.
 * `settings?` may be repeated at any time; replies are idempotent.
 * One page instance may have several requests in flight; `requestId`
   correlates them.

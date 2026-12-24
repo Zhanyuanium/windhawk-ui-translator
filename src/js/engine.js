@@ -1,8 +1,8 @@
 /*!
  * windhawk-ui-translator - page-side engine (P2)
  *
- * Runs inside the Windhawk 2.0 UI, injected at document-created time and again
- * on navigation completion. Self-contained ES2020 IIFE: no imports, no eval,
+ * Runs inside the Windhawk 2.0 UI via Windhawk's UI extension channel
+ * (windhawkExtension port). Self-contained ES2020 IIFE: no imports, no eval,
  * no network access; every byte leaves the page through the mod's `whtr1`
  * channel (see docs/PROTOCOL.md). Translation renders in place; pointer over a
  * block shows the original, and on touch a tap toggles that block.
@@ -102,10 +102,21 @@
 
   const CHANNEL = () => {
     try {
-      return (window.chrome && window.chrome.webview) || null;
+      // Windhawk 2.0.0-beta.1+ runs this script as a UI extension and passes
+      // the extension's EventTarget port as the wrapper parameter
+      // `windhawkExtension`.
+      if (
+        typeof windhawkExtension !== 'undefined' &&
+        windhawkExtension &&
+        typeof windhawkExtension.postMessage === 'function' &&
+        typeof windhawkExtension.addEventListener === 'function'
+      ) {
+        return windhawkExtension;
+      }
     } catch (_) {
-      return null;
+      /* ignore */
     }
+    return null;
   };
 
   // ---------------------------------------------------------------------------
@@ -189,6 +200,7 @@
     settingsTimer: 0,
     observer: null,
     messageListener: null,
+    closeListener: null,
     renderQueue: new Set(),
     renderScheduled: false,
     scanQueue: null,
@@ -3427,8 +3439,12 @@
         const listener = (e) => safe(() => onMessage(e), 'message');
         wv.addEventListener('message', listener);
         state.messageListener = listener;
+        const closeListener = () => safe(() => teardown(), 'close');
+        wv.addEventListener('close', closeListener);
+        state.closeListener = closeListener;
         state.connected = true;
       } catch (e) {
+        detachChannel();
         problem('message listener: ' + (e && e.message ? e.message : e));
         return false;
       }
@@ -3491,13 +3507,23 @@
 
   function detachChannel() {
     const wv = CHANNEL();
-    if (!wv || !state.messageListener) return;
-    try {
-      wv.removeEventListener('message', state.messageListener);
-    } catch (_) {
-      /* ignore */
+    if (!wv) return;
+    if (state.messageListener) {
+      try {
+        wv.removeEventListener('message', state.messageListener);
+      } catch (_) {
+        /* ignore */
+      }
+      state.messageListener = null;
     }
-    state.messageListener = null;
+    if (state.closeListener) {
+      try {
+        wv.removeEventListener('close', state.closeListener);
+      } catch (_) {
+        /* ignore */
+      }
+      state.closeListener = null;
+    }
   }
 
   // `teardown`: the mod is unloading. Run the disable path synchronously and
@@ -3600,17 +3626,11 @@
   }
 
   try {
+    if (!CHANNEL()) return;
     installCss();
     startObserver();
     installInputHandlers();
-
-    const deadline = Date.now() + 5000;
-    const boot = () => {
-      if (state.dead) return;
-      if (connect()) return;
-      if (Date.now() < deadline) setTimeout(() => safe(boot, 'boot'), 50);
-    };
-    boot();
+    connect();
 
     publicApi = {
       __engine: { revive: revivify, alive: () => !state.dead },
