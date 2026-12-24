@@ -3164,7 +3164,17 @@ async function extensionChannelCase() {
   env.check('extension: no engine problems logged', env.problems.length === 0, env.problems.join(' | '));
   env.report();
   env.window.close();
-  return counts(env);
+
+  // Without windhawkExtension, the engine stays idle and never falls back to
+  // window.chrome.webview.
+  const noExt = mount(JSDOM, { html: fixture.all(), webviewOnly: true });
+  await noExt.wait(300);
+  noExt.check('extension: idle without windhawkExtension', noExt.api() === undefined, String(noExt.api()));
+  noExt.check('extension: no style injected without windhawkExtension', !noExt.doc.getElementById('whtr-style'));
+  noExt.check('extension: never posts to chrome.webview', noExt.webviewPosts.length === 0, noExt.webviewPosts.join(' | '));
+  noExt.window.close();
+
+  return counts(env, noExt);
 }
 
 // ---------------------------------------------------------------------------

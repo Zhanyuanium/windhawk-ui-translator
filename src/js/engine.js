@@ -1,8 +1,8 @@
 /*!
  * windhawk-ui-translator - page-side engine (P2)
  *
- * Runs inside the Windhawk 2.0 UI, injected at document-created time and again
- * on navigation completion. Self-contained ES2020 IIFE: no imports, no eval,
+ * Runs inside the Windhawk 2.0 UI via Windhawk's UI extension channel
+ * (windhawkExtension port). Self-contained ES2020 IIFE: no imports, no eval,
  * no network access; every byte leaves the page through the mod's `whtr1`
  * channel (see docs/PROTOCOL.md). Translation renders in place; pointer over a
  * block shows the original, and on touch a tap toggles that block.
@@ -102,11 +102,9 @@
 
   const CHANNEL = () => {
     try {
-      // When Windhawk runs this script as a UI extension (Windhawk 2.0.0-beta.1
-      // and newer), it passes the extension's port as the wrapper function's
-      // parameter. The port has the same postMessage/message API as WebView2's
-      // window.chrome.webview, and stays valid regardless of when the mod
-      // loaded relative to the WebView2 environment.
+      // Windhawk 2.0.0-beta.1+ runs this script as a UI extension and passes
+      // the extension's EventTarget port as the wrapper parameter
+      // `windhawkExtension`.
       if (
         typeof windhawkExtension !== 'undefined' &&
         windhawkExtension &&
@@ -118,11 +116,7 @@
     } catch (_) {
       /* ignore */
     }
-    try {
-      return (window.chrome && window.chrome.webview) || null;
-    } catch (_) {
-      return null;
-    }
+    return null;
   };
 
   // ---------------------------------------------------------------------------
@@ -3632,17 +3626,11 @@
   }
 
   try {
+    if (!CHANNEL()) return;
     installCss();
     startObserver();
     installInputHandlers();
-
-    const deadline = Date.now() + 5000;
-    const boot = () => {
-      if (state.dead) return;
-      if (connect()) return;
-      if (Date.now() < deadline) setTimeout(() => safe(boot, 'boot'), 50);
-    };
-    boot();
+    connect();
 
     publicApi = {
       __engine: { revive: revivify, alive: () => !state.dead },

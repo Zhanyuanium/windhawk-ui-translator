@@ -9,7 +9,7 @@
 // @github          https://github.com/Zhanyuanium
 // @include         windhawk-ui.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -luuid -ladvapi32 -lwinhttp
+// @compilerOptions -ladvapi32 -lwinhttp
 // @license         GPL-3.0
 // ==/WindhawkMod==
 
@@ -268,12 +268,9 @@ the LLM once a base URL and a key are configured. Google is not offered.
 
 ## Notes
 
-* On Windhawk 2.0.0-beta.1 and newer the mod uses Windhawk's UI extension
-  channel, so it also works when the UI was already running before the mod
-  loaded and after the page reloads. Older Windhawk builds use the WebView2
-  hook instead, where enabling the mod while the UI is already running only
-  takes effect after the UI process restarts: close and reopen Windhawk
-  (`windhawk-ui.exe`), not just the tray icon.
+* Requires Windhawk 2.0.0-beta.1 or newer. The mod uses Windhawk's UI
+  extension channel, so it works immediately even when enabled or reloaded
+  while the UI is already running and after the page reloads.
 * The auto target language follows Windhawk's UI language, then the page or OS
   language (portable builds may not follow their own instance's); changes apply
   on the next page load or settings change.
@@ -289,36 +286,20 @@ plaintext setting is the fallback, stored in Windhawk's own settings.
 */
 // ==/WindhawkModReadme==
 
-// Injects the page-side translator into Windhawk's WebView2 UI.
+// Runs the page-side translator inside Windhawk's UI via Windhawk 2.0's
+// exported UI extension channel (WhUiExtensionRegister / PostMessage /
+// Unregister).
 //
-// windhawk-ui.exe is a Tauri app which hosts WebView2. Tauri/wry links the
-// static WebView2 loader, so CreateCoreWebView2EnvironmentWithOptions is not an
-// import of windhawk-ui.exe: the loader resolves
-// CreateWebViewEnvironmentWithOptionsInternal from EmbeddedBrowserWebView.dll
-// via GetProcAddress, which is what this mod intercepts.
-//
-// Hooks validate the interfaces, slots and values they use and log and skip
-// when the shape is unexpected. Access violations are not swallowed: the mod
-// no longer hides them behind SEH, so an unexpected fault propagates instead
-// of being ignored (the maintainer's preference). Cleanup is not fail-soft
-// either: a failure while unwinding blocks the unload instead of pretending it
-// succeeded.
+// Cleanup is not fail-soft: a failure while unwinding blocks the unload
+// instead of pretending it succeeded.
 //
 // Logging goes to Wh_Log only (Windhawk's log pane). To watch it outside the
 // app, run scripts/dbwin-log.ps1, which captures OutputDebugString from the
 // windhawk-ui.exe process.
-//
-// Vtable slots are 0-based COM indices taken from the official WebView2.h
-// (1.0.3719.77 and 1.0.992.28 declare the interfaces in the same order, so the
-// navigation slots 7/8/15/16 line up with AddScript = 27,
-// RemoveScriptToExecuteOnDocumentCreated = 28 and ExecuteScript = 29). The
-// named constants below are the reference; every slot is still range-validated
-// against EmbeddedBrowserWebView.dll before it is called.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include <objbase.h>
 #include <wincred.h>
 #include <winhttp.h>
 
@@ -353,69 +334,20 @@ plaintext setting is the fallback, stored in Windhawk's own settings.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Slot numbers
-// ---------------------------------------------------------------------------
-
-static constexpr size_t kEnvSlotCreateController = 3;
-static constexpr size_t kEnvSlotCreateControllerWithOptions = 21;
-static constexpr size_t kSlotAddRef = 1;
-static constexpr size_t kSlotRelease = 2;
-
-static constexpr size_t kControllerSlotGetCoreWebView2 = 25;
-
-static constexpr size_t kWebViewSlotGetSettings = 3;
-static constexpr size_t kWebViewSlotAddNavigationStarting = 7;
-static constexpr size_t kWebViewSlotRemoveNavigationStarting = 8;
-static constexpr size_t kWebViewSlotAddNavigationCompleted = 15;
-static constexpr size_t kWebViewSlotRemoveNavigationCompleted = 16;
-static constexpr size_t kWebViewSlotAddScript = 27;
-static constexpr size_t kWebViewSlotRemoveScript = 28;
-static constexpr size_t kWebViewSlotExecuteScript = 29;
-static constexpr size_t kWebViewSlotPostWebMessageAsString = 33;
-static constexpr size_t kWebViewSlotAddWebMessageReceived = 34;
-static constexpr size_t kWebViewSlotRemoveWebMessageReceived = 35;
-
-static constexpr size_t kSettingsSlotGetIsWebMessageEnabled = 5;
-static constexpr size_t kSettingsSlotPutIsWebMessageEnabled = 6;
-
-static constexpr size_t kArgsSlotTryGetWebMessageAsString = 5;
-static constexpr size_t kNavigationStartingArgsSlotGetUri = 3;
-static constexpr size_t kNavigationCompletedArgsSlotGetIsSuccess = 3;
-static constexpr size_t kNavigationCompletedArgsSlotGetWebErrorStatus = 4;
-static constexpr size_t kNavigationCompletedArgsSlotGetNavigationId = 5;
-
-// The callback object always has Invoke at vtable index 3.
-static constexpr size_t kCallbackSlotInvoke = 3;
-
-// ICoreWebView2Environment12+ has well under 64 methods. Copying a few extra
-// entries is harmless (the same words would be read from the original vtable
-// area anyway) and keeps future callers from running off the copy.
-static constexpr size_t kEnvVtblSlots = 64;
-
-// ---------------------------------------------------------------------------
-// P0 JavaScript
+// Page-side JavaScript engine
 //
-// The same text runs twice: at document-created time (AddScriptToExecute...) and
-// again on the current document from ExecuteScript. At document-created time
-// window.chrome.webview does not exist yet; WebView2 installs it later, after
-// that page script has run. Creating the "already initialised" marker at that
-// point would therefore disable every later injection without ever having sent
-// anything. So the marker is only created once the channel exists; until then
-// a bounded setTimeout retry waits for it. `installed` (message listener
-// registered) and `sent` (hello posted) are independent flags, and the page
-// stays untouched when the channel never appears.
-//
-// The IIFE's return value is a JSON probe. ExecuteScript returns the value of
-// the script's last expression, so the mod's "... result=%s" log line shows
-// the state of the document the script actually reached.
+// Registered with WhUiExtensionRegister. Windhawk runs this script as the body
+// of a wrapper function in every document once parsed (and immediately in the
+// current document if already parsed), passing the extension's EventTarget port
+// as `windhawkExtension`. Generated from src/js/engine.js via tools/build.ts.
 // ---------------------------------------------------------------------------
 
 static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
 /*!
  * windhawk-ui-translator - page-side engine (P2)
  *
- * Runs inside the Windhawk 2.0 UI, injected at document-created time and again
- * on navigation completion. Self-contained ES2020 IIFE: no imports, no eval,
+ * Runs inside the Windhawk 2.0 UI via Windhawk's UI extension channel
+ * (windhawkExtension port). Self-contained ES2020 IIFE: no imports, no eval,
  * no network access; every byte leaves the page through the mod's `whtr1`
  * channel (see docs/PROTOCOL.md). Translation renders in place; pointer over a
  * block shows the original, and on touch a tap toggles that block.
@@ -515,11 +447,9 @@ static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
 
   const CHANNEL = () => {
     try {
-      // When Windhawk runs this script as a UI extension (Windhawk 2.0.0-beta.1
-      // and newer), it passes the extension's port as the wrapper function's
-      // parameter. The port has the same postMessage/message API as WebView2's
-      // window.chrome.webview, and stays valid regardless of when the mod
-      // loaded relative to the WebView2 environment.
+      // Windhawk 2.0.0-beta.1+ runs this script as a UI extension and passes
+      // the extension's EventTarget port as the wrapper parameter
+      // `windhawkExtension`.
       if (
         typeof windhawkExtension !== 'undefined' &&
         windhawkExtension &&
@@ -531,11 +461,7 @@ static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
     } catch (_) {
       /* ignore */
     }
-    try {
-      return (window.chrome && window.chrome.webview) || null;
-    } catch (_) {
-      return null;
-    }
+    return null;
   };
 
   // ---------------------------------------------------------------------------
@@ -4045,17 +3971,11 @@ static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
   }
 
   try {
+    if (!CHANNEL()) return;
     installCss();
     startObserver();
     installInputHandlers();
-
-    const deadline = Date.now() + 5000;
-    const boot = () => {
-      if (state.dead) return;
-      if (connect()) return;
-      if (Date.now() < deadline) setTimeout(() => safe(boot, 'boot'), 50);
-    };
-    boot();
+    connect();
 
     publicApi = {
       __engine: { revive: revivify, alive: () => !state.dead },
@@ -4077,179 +3997,13 @@ static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
 )WHTR_JS";
 
 // ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-// ABI-compatible with WebView2's EventRegistrationToken (a single 64-bit
-// value passed by value on x86-64).
-struct EventRegistrationToken {
-    LONGLONG value;
-};
-static_assert(sizeof(EventRegistrationToken) == sizeof(LONGLONG));
-
-using FnQueryInterface = HRESULT(STDMETHODCALLTYPE*)(void*, const IID&, void**);
-using FnAddRef = ULONG(STDMETHODCALLTYPE*)(void*);
-using FnRelease = ULONG(STDMETHODCALLTYPE*)(void*);
-
-using FnEnvCreateController =
-    HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*);
-using FnEnvCreateControllerWithOptions =
-    HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*, void*);
-using FnEnvHandlerInvoke = HRESULT(STDMETHODCALLTYPE*)(void*, HRESULT, void*);
-
-using FnControllerGetCoreWebView2 =
-    HRESULT(STDMETHODCALLTYPE*)(void*, void**);
-using FnControllerHandlerInvoke =
-    HRESULT(STDMETHODCALLTYPE*)(void*, HRESULT, void*);
-
-using FnGetSettings = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
-using FnGetBool = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL*);
-using FnPutBool = HRESULT(STDMETHODCALLTYPE*)(void*, BOOL);
-using FnAddScript =
-    HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, void*);
-using FnRemoveScript =
-    HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR);
-using FnExecuteScript =
-    HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, void*);
-using FnPostWebMessageAsString =
-    HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR);
-using FnAddWebMessageReceived =
-    HRESULT(STDMETHODCALLTYPE*)(void*, void*, EventRegistrationToken*);
-using FnRemoveWebMessageReceived =
-    HRESULT(STDMETHODCALLTYPE*)(void*, EventRegistrationToken);
-using FnTryGetWebMessageAsString =
-    HRESULT(STDMETHODCALLTYPE*)(void*, LPWSTR*);
-using FnScriptHandlerInvoke =
-    HRESULT(STDMETHODCALLTYPE*)(void*, HRESULT, LPCWSTR);
-
-// Navigation starting/completed events and their args. The event handler
-// signature is Invoke(ICoreWebView2* sender, <args>* args).
-using FnGetString = HRESULT(STDMETHODCALLTYPE*)(void*, LPWSTR*);
-using FnGetInt32 = HRESULT(STDMETHODCALLTYPE*)(void*, int*);
-using FnGetUInt64 = HRESULT(STDMETHODCALLTYPE*)(void*, UINT64*);
-using FnAddNavigationEventHandler =
-    HRESULT(STDMETHODCALLTYPE*)(void*, void*, EventRegistrationToken*);
-using FnRemoveNavigationEventHandler =
-    HRESULT(STDMETHODCALLTYPE*)(void*, EventRegistrationToken);
-using FnNavigationEventHandlerInvoke =
-    HRESULT(STDMETHODCALLTYPE*)(void*, void*, void*);
-
-using FnCreateEnv = HRESULT(STDMETHODCALLTYPE*)(
-    BOOL fromClientDll,
-    int runtimeType,
-    PCWSTR userDataFolder,
-    IUnknown* environmentOptions,
-    void* handler);
-
-using FnGetProcAddress = FARPROC(WINAPI*)(HMODULE, LPCSTR);
-
-// ---------------------------------------------------------------------------
-// Module / vtable helpers
-// ---------------------------------------------------------------------------
-
-static std::atomic<HMODULE> g_embeddedBrowserModule{nullptr};
-
-static HMODULE P0GetEmbeddedBrowserModule() {
-    HMODULE module = g_embeddedBrowserModule.load(std::memory_order_acquire);
-    if (module) {
-        return module;
-    }
-
-    // Cheap atomic load on the hot path; the API call only happens until the
-    // DLL is loaded for the first time.
-    module = GetModuleHandleW(L"EmbeddedBrowserWebView.dll");
-    if (module) {
-        g_embeddedBrowserModule.store(module, std::memory_order_release);
-    }
-    return module;
-}
-
-// Checks that a function pointer belongs to EmbeddedBrowserWebView.dll. This
-// is deliberately stricter than "is executable": the WebView2 COM objects are
-// implemented by that module, so every slot we call must live there.
-static bool P0IsModuleCode(const void* code) {
-    if (!code) {
-        return false;
-    }
-
-    HMODULE module = P0GetEmbeddedBrowserModule();
-    if (!module) {
-        return false;
-    }
-
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(code, &mbi, sizeof(mbi))) {
-        return false;
-    }
-
-    return mbi.AllocationBase == module;
-}
-
-static void* P0GetRawSlot(void* object, size_t index) {
-    if (!object) {
-        return nullptr;
-    }
-    void** vtbl = *reinterpret_cast<void***>(object);
-    return vtbl ? vtbl[index] : nullptr;
-}
-
-static bool P0GetValidatedSlot(void* object, size_t index, void** out) {
-    if (!object || !out) {
-        return false;
-    }
-    void* fn = P0GetRawSlot(object, index);
-    if (!P0IsModuleCode(fn)) {
-        return false;
-    }
-    *out = fn;
-    return true;
-}
-
-// Copies the slots of the original vtable before the default slot is replaced.
-// The vtable belongs to a COM environment object that WebView2 created and that
-// was validated before this call, so a fault here is a real defect and
-// propagates instead of being swallowed.
-static void P0CopyVtable(void** dst, void** src, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        dst[i] = src[i];
-    }
-}
-
-static HRESULT P0ForwardEnvHandler(void* app, HRESULT hr, void* env) {
-    if (!app) {
-        return S_OK;
-    }
-    auto fn =
-        reinterpret_cast<FnEnvHandlerInvoke>(P0GetRawSlot(app, kCallbackSlotInvoke));
-    if (!fn) {
-        return E_FAIL;
-    }
-    return fn(app, hr, env);
-}
-
-static HRESULT P0ForwardControllerHandler(void* app,
-                                          HRESULT hr,
-                                          void* controller) {
-    if (!app) {
-        return S_OK;
-    }
-    auto fn = reinterpret_cast<FnControllerHandlerInvoke>(
-        P0GetRawSlot(app, kCallbackSlotInvoke));
-    if (!fn) {
-        return E_FAIL;
-    }
-    return fn(app, hr, controller);
-}
-
-// ---------------------------------------------------------------------------
 // Mod lifecycle
 //
 // One atomic state drives every entry point: Init -> Running -> Stopping ->
-// Stopped. No entry point does any work unless the state is Running (the
-// teardown path itself is the only exception, and it is driven by the UI
-// thread). The state is set to Stopping as the very first thing
-// Wh_ModBeforeUninit does, so no new work can be admitted while the pool, the
-// cache saver and the WebView2 objects are being torn down.
+// Stopped. No entry point does any work unless the state is Running. The
+// state is set to Stopping as the very first thing Wh_ModBeforeUninit does,
+// so no new work can be admitted while the worker pool, cache saver, UI
+// extension registration and dispatch thread are being torn down.
 // ---------------------------------------------------------------------------
 
 enum class P1Lifecycle : int {
@@ -4261,9 +4015,7 @@ enum class P1Lifecycle : int {
 
 static std::atomic<P1Lifecycle> g_p1Lifecycle{P1Lifecycle::Init};
 
-// Thread id of the WebView2 UI thread that created the dispatch window and
-// owns every wrapper handed to WebView2. Set by P1NoteUiThread before the first
-// wrapper is handed over and never cleared; zero until then.
+// Thread id of the dispatch thread that owns the message-only window.
 static std::atomic<DWORD> g_p1UiThreadId{0};
 
 static bool P1IsRunning() {
@@ -4271,948 +4023,15 @@ static bool P1IsRunning() {
            P1Lifecycle::Running;
 }
 
-// Number of COM callback objects handed to WebView2 that have not reached
-// their final Release yet. Every wrapper passed to a WebView2 method is
-// counted before the call; P0WrapperRelease decrements it after the finalizer
-// ran.
-//
-// Number of webview references held by AddScript completion handlers. The
-// reference keeps the webview alive until the completion arrives, so a late
-// completion can still remove the document-created script. P0ReleaseScriptWebView
-// transfers the reference to the UI-thread release queue and decrements it.
-//
-// Both counters share one lock. The engine thread waits for them to reach zero
-// after it asked the UI thread for the teardown: that is the point where no
-// wrapper and no held AddScript reference can call into this image any more.
-// WebView2 normally hands these objects back, and runs the completions that
-// decrement them, on the UI thread that created them. A decrement seen on any
-// other thread still signals the event; it only arms the post-wait grace.
-static SRWLOCK g_p0OutstandingLock = SRWLOCK_INIT;
-static long g_p0OutstandingCallbacks = 0;      // g_p0OutstandingLock
-static long g_p0OutstandingAddScriptRefs = 0;  // g_p0OutstandingLock
-
-// Manual-reset event, created in Wh_ModInit. Signalled as soon as the teardown
-// was requested, the UI-thread handler completed, and both counters reached
-// zero, on any thread; Wh_ModBeforeUninit waits on it before it asks the UI
-// thread to destroy the dispatch window.
-static HANDLE g_p1TeardownEvent = nullptr;
-static std::atomic<bool> g_p1TeardownRequested{false};
-
-// Re-entry guard for the UI-thread teardown handler. It is never cleared, so a
-// duplicate posted request cannot start a second teardown. It does not gate the
-// event; g_p1TeardownCompleted does.
-static std::atomic<bool> g_p1TeardownInProgress{false};
-
-// Set by P1RunTeardownOnUiThread only after the whole cleanup, including
-// P0RestoreEnvironment(true), returned inside its try block. A release that
-// empties the counters before that point cannot signal the event early, and an
-// exception leaves this false so the engine thread keeps waiting.
-static std::atomic<bool> g_p1TeardownCompleted{false};
-
-// Sticky: a wrapper was released on a thread that is not the WebView2 UI
-// thread. That frame cannot be proven to have returned, so the unload waits a
-// 2 s grace after the event, measured from that release, and logs a DEFECT. The
-// flag does not gate the event itself.
-static std::atomic<bool> g_p1ReleaseOffThread{false};
-
-// Tick of the most recent off-thread decrement. The grace is measured from that
-// release, not from the moment the event returns, so the releasing frame gets
-// its whole window even when the teardown finished long before the wait. Zero
-// means no off-thread release was recorded.
-static std::atomic<ULONGLONG> g_p1LastOffThreadReleaseTick{0};
-
-// Must be called with g_p0OutstandingLock held. Signals on a zero reached on
-// any thread: the counters and the completion flag are the whole condition, and
-// an off-thread release is covered by the post-wait grace in
-// P1TeardownUiThread rather than by withholding the event.
-static void P1MaybeSignalTeardownLocked() {
-    // Only a zero reached after the unload asked for the teardown says
-    // anything about the teardown.
-    if (!g_p1TeardownRequested.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (g_p0OutstandingCallbacks != 0 || g_p0OutstandingAddScriptRefs != 0) {
-        return;
-    }
-    if (!g_p1TeardownCompleted.load(std::memory_order_acquire)) {
-        return;
-    }
-    SetEvent(g_p1TeardownEvent);
-}
-
-// Must be called with g_p0OutstandingLock held. Every decrement runs this: a
-// wrapper released on a thread that is not the WebView2 UI thread cannot be
-// proven to have returned, so it arms the post-wait grace and logs the defect
-// once. It does not withhold the event.
-static void P1LatchReleaseOffThreadLocked() {
-    DWORD uiThread = g_p1UiThreadId.load(std::memory_order_acquire);
-    DWORD current = GetCurrentThreadId();
-    if (uiThread != 0 && current == uiThread) {
-        return;
-    }
-    // Recorded on every off-thread decrement, not only the first one: the
-    // unload's grace is measured from the last of them, and the log may take
-    // long enough to matter.
-    g_p1LastOffThreadReleaseTick.store(GetTickCount64(),
-                                       std::memory_order_release);
-    if (!g_p1ReleaseOffThread.exchange(true, std::memory_order_acq_rel)) {
-        Wh_Log(L"[p1] DEFECT: a wrapper was released on thread %lu, not the "
-               L"known UI thread %lu; that frame cannot be proven to have "
-               L"returned, so the unload waits a 2 s grace after the teardown "
-               L"event",
-               static_cast<unsigned long>(current),
-               static_cast<unsigned long>(uiThread));
-    }
-}
-
-static void P0CountHandedOver() {
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    ++g_p0OutstandingCallbacks;
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-}
-
-static void P0CountCallbackReleased() {
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    --g_p0OutstandingCallbacks;
-    P1LatchReleaseOffThreadLocked();
-    P1MaybeSignalTeardownLocked();
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-}
-
-static void P0CountAddScriptRefHeld() {
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    ++g_p0OutstandingAddScriptRefs;
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-}
-
-static void P0CountAddScriptRefReleased() {
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    --g_p0OutstandingAddScriptRefs;
-    P1LatchReleaseOffThreadLocked();
-    P1MaybeSignalTeardownLocked();
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-}
-
-// ---------------------------------------------------------------------------
-// Ref-counted callback wrappers
-//
-// The wrappers are plain structs whose first bytes are the COM vptr. The
-// vtable is built by hand: QueryInterface, AddRef, Release, Invoke.
-//
-// Each wrapper answers QueryInterface for IID_IUnknown and for exactly the
-// handler interface it implements; every other IID gets E_NOINTERFACE. The
-// IIDs are copied from the local WebView2.h
-// (microsoft.web.webview2\1.0.3719.77\build\native\include\WebView2.h).
-// ---------------------------------------------------------------------------
-
-// ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler
-// {4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D}
-static const IID kIidEnvironmentCompleted = {
-    0x4e8a3389, 0xc9d8, 0x4bd2, {0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d}};
-// ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
-// {6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}
-static const IID kIidControllerCompleted = {
-    0x6c4819f3, 0xc9b7, 0x4260, {0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c}};
-// ICoreWebView2WebMessageReceivedEventHandler
-// {57213F19-00E6-49FA-8E07-898EA01ECBD2}
-static const IID kIidWebMessageReceived = {
-    0x57213f19, 0x00e6, 0x49fa, {0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2}};
-// ICoreWebView2NavigationStartingEventHandler
-// {9ADBE429-F36D-432B-9DDC-F8881FBD76E3}
-static const IID kIidNavigationStarting = {
-    0x9adbe429, 0xf36d, 0x432b, {0x9d, 0xdc, 0xf8, 0x88, 0x1f, 0xbd, 0x76, 0xe3}};
-// ICoreWebView2NavigationCompletedEventHandler
-// {D33A35BF-1C49-4F98-93AB-006E0533FE1C}
-static const IID kIidNavigationCompleted = {
-    0xd33a35bf, 0x1c49, 0x4f98, {0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c}};
-// ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler
-// {B99369F3-9B11-47B5-BC6F-8E7895FCEA17}
-static const IID kIidAddScriptCompleted = {
-    0xb99369f3, 0x9b11, 0x47b5, {0xbc, 0x6f, 0x8e, 0x78, 0x95, 0xfc, 0xea, 0x17}};
-// ICoreWebView2ExecuteScriptCompletedHandler
-// {49511172-CC67-4BCA-9923-137112F4C4CC}
-static const IID kIidExecuteScriptCompleted = {
-    0x49511172, 0xcc67, 0x4bca, {0x99, 0x23, 0x13, 0x71, 0x12, 0xf4, 0xc4, 0xcc}};
-
-struct P0WrapperBase {
-    const void* const* vtbl;
-    volatile LONG ref;
-    void (*finalize)(P0WrapperBase*);
-    const IID* iid;  // the one handler interface this wrapper implements
-    // True once the wrapper was passed to a WebView2 method and counted in
-    // g_p0OutstandingCallbacks. The final Release decrements the counter.
-    bool counted;
-};
-
-struct P0EnvHandler : P0WrapperBase {
-    void* app;
-};
-
-struct P0ControllerHandler : P0WrapperBase {
-    void* app;
-};
-
-struct P0MessageHandler : P0WrapperBase {};
-
-struct P0ScriptHandler : P0WrapperBase {
-    const wchar_t* label;
-    // HRESULT of the call that created this handler, filled in right after the
-    // call returns so the (asynchronous) completion log can include it.
-    HRESULT immediateHr;
-    // AddScript only: an owned webview reference kept until the completion
-    // arrives. It must outlive the teardown's P0CleanupWebView, otherwise a
-    // completion that arrives after Stopping cannot remove the script.
-    void* webView;
-};
-
-struct P0NavigationStartingHandler : P0WrapperBase {};
-
-struct P0NavigationCompletedHandler : P0WrapperBase {};
-
-static HRESULT STDMETHODCALLTYPE P0WrapperQueryInterface(P0WrapperBase* self,
-                                                         const IID& riid,
-                                                         void** ppv);
-static ULONG STDMETHODCALLTYPE P0WrapperAddRef(P0WrapperBase* self);
-static ULONG STDMETHODCALLTYPE P0WrapperRelease(P0WrapperBase* self);
-
-static void P0EnvHandlerFinalize(P0WrapperBase* self);
-static void P0ControllerHandlerFinalize(P0WrapperBase* self);
-static void P0MessageHandlerFinalize(P0WrapperBase* self);
-static void P0ScriptHandlerFinalize(P0WrapperBase* self);
-static void P0NavigationStartingHandlerFinalize(P0WrapperBase* self);
-static void P0NavigationCompletedHandlerFinalize(P0WrapperBase* self);
-
-// Defined next to the release queue; the finalizer hands the held webview
-// reference to the UI thread instead of calling Release itself.
-static void P0ReleaseScriptWebView(P0ScriptHandler* handler);
-
-static HRESULT STDMETHODCALLTYPE P0EnvHandlerInvoke(P0EnvHandler* self,
-                                                    HRESULT hr,
-                                                    void* env);
-static HRESULT STDMETHODCALLTYPE P0ControllerHandlerInvoke(
-    P0ControllerHandler* self,
-    HRESULT hr,
-    void* controller);
-static HRESULT STDMETHODCALLTYPE P0MessageHandlerInvoke(
-    P0MessageHandler* self,
-    void* sender,
-    void* args);
-static HRESULT STDMETHODCALLTYPE P0ScriptHandlerInvoke(
-    P0ScriptHandler* self,
-    HRESULT hr,
-    LPCWSTR text);
-static HRESULT STDMETHODCALLTYPE P0NavigationStartingInvoke(
-    P0NavigationStartingHandler* self,
-    void* sender,
-    void* args);
-static HRESULT STDMETHODCALLTYPE P0NavigationCompletedInvoke(
-    P0NavigationCompletedHandler* self,
-    void* sender,
-    void* args);
-
-static HRESULT STDMETHODCALLTYPE P0EnvCreateControllerThunk(void* self,
-                                                            HWND parent,
-                                                            void* handler);
-static HRESULT STDMETHODCALLTYPE P0EnvCreateControllerWithOptionsThunk(
-    void* self,
-    HWND parent,
-    void* options,
-    void* handler);
-
-static const void* const kEnvHandlerVtbl[4] = {
-    reinterpret_cast<const void*>(&P0WrapperQueryInterface),
-    reinterpret_cast<const void*>(&P0WrapperAddRef),
-    reinterpret_cast<const void*>(&P0WrapperRelease),
-    reinterpret_cast<const void*>(&P0EnvHandlerInvoke),
-};
-
-static const void* const kControllerHandlerVtbl[4] = {
-    reinterpret_cast<const void*>(&P0WrapperQueryInterface),
-    reinterpret_cast<const void*>(&P0WrapperAddRef),
-    reinterpret_cast<const void*>(&P0WrapperRelease),
-    reinterpret_cast<const void*>(&P0ControllerHandlerInvoke),
-};
-
-static const void* const kMessageHandlerVtbl[4] = {
-    reinterpret_cast<const void*>(&P0WrapperQueryInterface),
-    reinterpret_cast<const void*>(&P0WrapperAddRef),
-    reinterpret_cast<const void*>(&P0WrapperRelease),
-    reinterpret_cast<const void*>(&P0MessageHandlerInvoke),
-};
-
-static const void* const kScriptHandlerVtbl[4] = {
-    reinterpret_cast<const void*>(&P0WrapperQueryInterface),
-    reinterpret_cast<const void*>(&P0WrapperAddRef),
-    reinterpret_cast<const void*>(&P0WrapperRelease),
-    reinterpret_cast<const void*>(&P0ScriptHandlerInvoke),
-};
-
-static const void* const kNavigationStartingHandlerVtbl[4] = {
-    reinterpret_cast<const void*>(&P0WrapperQueryInterface),
-    reinterpret_cast<const void*>(&P0WrapperAddRef),
-    reinterpret_cast<const void*>(&P0WrapperRelease),
-    reinterpret_cast<const void*>(&P0NavigationStartingInvoke),
-};
-
-static const void* const kNavigationCompletedHandlerVtbl[4] = {
-    reinterpret_cast<const void*>(&P0WrapperQueryInterface),
-    reinterpret_cast<const void*>(&P0WrapperAddRef),
-    reinterpret_cast<const void*>(&P0WrapperRelease),
-    reinterpret_cast<const void*>(&P0NavigationCompletedInvoke),
-};
-
-// Answer IID_IUnknown and the one handler interface the wrapper implements.
-// Anything else is E_NOINTERFACE with a null out pointer, as COM requires.
-static HRESULT STDMETHODCALLTYPE P0WrapperQueryInterface(P0WrapperBase* self,
-                                                         const IID& riid,
-                                                         void** ppv) {
-    if (!ppv) {
-        return E_POINTER;
-    }
-
-    if (!self || !(IsEqualGUID(riid, IID_IUnknown) ||
-                   (self->iid && IsEqualGUID(riid, *self->iid)))) {
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    *ppv = self;
-    InterlockedIncrement(&self->ref);
-    return S_OK;
-}
-
-static ULONG STDMETHODCALLTYPE P0WrapperAddRef(P0WrapperBase* self) {
-    if (!self) {
-        return 0;
-    }
-    return static_cast<ULONG>(InterlockedIncrement(&self->ref));
-}
-
-static ULONG STDMETHODCALLTYPE P0WrapperRelease(P0WrapperBase* self) {
-    if (!self) {
-        return 0;
-    }
-
-    LONG count = InterlockedDecrement(&self->ref);
-    if (count == 0) {
-        bool counted = self->counted;
-        void (*finalize)(P0WrapperBase*) = self->finalize;
-        if (finalize) {
-            finalize(self);
-        }
-        // Decrement only after the finalizer ran: the teardown wait must not
-        // observe zero while the object is still being destroyed. The
-        // decrement latches an off-UI-thread release, and when it empties the
-        // counters P1MaybeSignalTeardownLocked signals the event if the
-        // teardown completed on the UI thread.
-        if (counted) {
-            P0CountCallbackReleased();
-        }
-    }
-    return static_cast<ULONG>(count);
-}
-
-// Counts a wrapper that is about to be passed to WebView2. Called on the UI
-// thread. Under the WebView2 contract the final Release also runs on that
-// thread; every decrement latches a release seen anywhere else.
-static void P0MarkHandedOver(P0WrapperBase* handler) {
-    if (!handler) {
-        return;
-    }
-    handler->counted = true;
-    P0CountHandedOver();
-}
-
-static void P0EnvHandlerFinalize(P0WrapperBase* self) {
-    auto* handler = static_cast<P0EnvHandler*>(self);
-    if (handler->app) {
-        auto release =
-            reinterpret_cast<FnRelease>(P0GetRawSlot(handler->app, kSlotRelease));
-        if (release) {
-            release(handler->app);
-        }
-    }
-    delete handler;
-}
-
-static void P0ControllerHandlerFinalize(P0WrapperBase* self) {
-    auto* handler = static_cast<P0ControllerHandler*>(self);
-    if (handler->app) {
-        auto release =
-            reinterpret_cast<FnRelease>(P0GetRawSlot(handler->app, kSlotRelease));
-        if (release) {
-            release(handler->app);
-        }
-    }
-    delete handler;
-}
-
-static void P0MessageHandlerFinalize(P0WrapperBase* self) {
-    delete static_cast<P0MessageHandler*>(self);
-}
-
-static void P0ScriptHandlerFinalize(P0WrapperBase* self) {
-    auto* handler = static_cast<P0ScriptHandler*>(self);
-    // No completion arrived (or it never took the reference): hand the held
-    // webview reference to the UI thread instead of releasing it here.
-    P0ReleaseScriptWebView(handler);
-    delete handler;
-}
-
-static void P0NavigationStartingHandlerFinalize(P0WrapperBase* self) {
-    delete static_cast<P0NavigationStartingHandler*>(self);
-}
-
-static void P0NavigationCompletedHandlerFinalize(P0WrapperBase* self) {
-    delete static_cast<P0NavigationCompletedHandler*>(self);
-}
-
-static P0EnvHandler* P0CreateEnvHandler(void* app) {
-    auto* handler = new (std::nothrow) P0EnvHandler();
-    if (!handler) {
-        return nullptr;
-    }
-
-    handler->vtbl = kEnvHandlerVtbl;
-    handler->ref = 1;
-    handler->finalize = &P0EnvHandlerFinalize;
-    handler->iid = &kIidEnvironmentCompleted;
-    handler->counted = false;
-    handler->app = app;
-
-    if (app) {
-        auto addRef = reinterpret_cast<FnAddRef>(P0GetRawSlot(app, kSlotAddRef));
-        if (!addRef) {
-            delete handler;
-            return nullptr;
-        }
-        addRef(app);
-    }
-
-    return handler;
-}
-
-static P0ControllerHandler* P0CreateControllerHandler(void* app) {
-    auto* handler = new (std::nothrow) P0ControllerHandler();
-    if (!handler) {
-        return nullptr;
-    }
-
-    handler->vtbl = kControllerHandlerVtbl;
-    handler->ref = 1;
-    handler->finalize = &P0ControllerHandlerFinalize;
-    handler->iid = &kIidControllerCompleted;
-    handler->counted = false;
-    handler->app = app;
-
-    if (app) {
-        auto addRef = reinterpret_cast<FnAddRef>(P0GetRawSlot(app, kSlotAddRef));
-        if (!addRef) {
-            delete handler;
-            return nullptr;
-        }
-        addRef(app);
-    }
-
-    return handler;
-}
-
-static P0MessageHandler* P0CreateMessageHandler() {
-    auto* handler = new (std::nothrow) P0MessageHandler();
-    if (!handler) {
-        return nullptr;
-    }
-
-    handler->vtbl = kMessageHandlerVtbl;
-    handler->ref = 1;
-    handler->finalize = &P0MessageHandlerFinalize;
-    handler->iid = &kIidWebMessageReceived;
-    handler->counted = false;
-    return handler;
-}
-
-static P0ScriptHandler* P0CreateScriptHandler(const wchar_t* label) {
-    auto* handler = new (std::nothrow) P0ScriptHandler();
-    if (!handler) {
-        return nullptr;
-    }
-
-    handler->vtbl = kScriptHandlerVtbl;
-    handler->ref = 1;
-    handler->finalize = &P0ScriptHandlerFinalize;
-    // The two completion handlers differ only by IID; the label says which call
-    // created this one.
-    handler->iid = (label && wcscmp(label, L"AddScript") == 0)
-                       ? &kIidAddScriptCompleted
-                       : &kIidExecuteScriptCompleted;
-    handler->label = label;
-    handler->immediateHr = E_FAIL;
-    handler->webView = nullptr;
-    handler->counted = false;
-    return handler;
-}
-
-static P0NavigationStartingHandler* P0CreateNavigationStartingHandler() {
-    auto* handler = new (std::nothrow) P0NavigationStartingHandler();
-    if (!handler) {
-        return nullptr;
-    }
-
-    handler->vtbl = kNavigationStartingHandlerVtbl;
-    handler->ref = 1;
-    handler->finalize = &P0NavigationStartingHandlerFinalize;
-    handler->iid = &kIidNavigationStarting;
-    handler->counted = false;
-    return handler;
-}
-
-static P0NavigationCompletedHandler* P0CreateNavigationCompletedHandler() {
-    auto* handler = new (std::nothrow) P0NavigationCompletedHandler();
-    if (!handler) {
-        return nullptr;
-    }
-
-    handler->vtbl = kNavigationCompletedHandlerVtbl;
-    handler->ref = 1;
-    handler->finalize = &P0NavigationCompletedHandlerFinalize;
-    handler->iid = &kIidNavigationCompleted;
-    handler->counted = false;
-    return handler;
-}
-
-// ---------------------------------------------------------------------------
-// Environment vtable patching
-// ---------------------------------------------------------------------------
-
-struct P0EnvPatchState {
-    std::mutex mtx;
-    void* env = nullptr;  // owns a reference while patched
-    void** originalVtbl = nullptr;
-    void** patchedVtbl = nullptr;
-    bool installed = false;
-};
-
-static P0EnvPatchState g_envPatch;
-static std::atomic<void*> g_origEnvCreateController{nullptr};
-static std::atomic<void*> g_origEnvCreateControllerWithOptions{nullptr};
-
-static void P0PatchEnvironment(void* env) {
-    if (!env) {
-        Wh_Log(L"[p0] env not patched: null environment");
-        return;
-    }
-
-    void** originalVtbl = *reinterpret_cast<void***>(env);
-    if (!originalVtbl || !P0IsModuleCode(originalVtbl)) {
-        Wh_Log(L"[p0] env=%p: vtable %p is not inside "
-               L"EmbeddedBrowserWebView.dll; not patching",
-               env, static_cast<void*>(originalVtbl));
-        return;
-    }
-    // The copy below reads kEnvVtblSlots entries from a vtable that has about
-    // 30, so the last address it touches must still be inside the module image.
-    // P0IsModuleCode compares the allocation base, so a data address in the
-    // image passes.
-    if (!P0IsModuleCode(originalVtbl + kEnvVtblSlots - 1)) {
-        Wh_Log(L"[p0] env=%p: vtable range leaves the module; not patching", env);
-        return;
-    }
-
-    void* slot3 = P0GetRawSlot(env, kEnvSlotCreateController);
-    void* slot21 = P0GetRawSlot(env, kEnvSlotCreateControllerWithOptions);
-    bool slot3InModule = P0IsModuleCode(slot3);
-    bool slot21InModule = P0IsModuleCode(slot21);
-    bool has3 = slot3InModule;
-    bool has21 = slot21InModule;
-
-    Wh_Log(L"[p0] env vtable: base=%p slot3=%p slot21=%p slot3InModule=%d "
-           L"slot21InModule=%d",
-           static_cast<void*>(originalVtbl), slot3, slot21,
-           slot3InModule ? 1 : 0, slot21InModule ? 1 : 0);
-
-    if (!has3 && !has21) {
-        Wh_Log(L"[p0] env=%p: neither slot 3 nor slot 21 is module code; not "
-               L"patching",
-               env);
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(g_envPatch.mtx);
-    if (g_envPatch.installed) {
-        Wh_Log(L"[p0] env=%p: another environment is already patched; skipping",
-               env);
-        return;
-    }
-
-    auto* copy = new (std::nothrow) void*[kEnvVtblSlots];
-    if (!copy) {
-        Wh_Log(L"[p0] env=%p: out of memory for the vtable copy", env);
-        return;
-    }
-
-    P0CopyVtable(copy, originalVtbl, kEnvVtblSlots);
-
-    if (has3) {
-        copy[kEnvSlotCreateController] =
-            reinterpret_cast<void*>(&P0EnvCreateControllerThunk);
-    }
-    if (has21) {
-        copy[kEnvSlotCreateControllerWithOptions] =
-            reinterpret_cast<void*>(&P0EnvCreateControllerWithOptionsThunk);
-    }
-
-    auto addRef =
-        reinterpret_cast<FnAddRef>(P0GetRawSlot(env, kSlotAddRef));
-    if (!addRef) {
-        Wh_Log(L"[p0] env=%p: AddRef slot missing; not patching", env);
-        delete[] copy;
-        return;
-    }
-    addRef(env);
-
-    g_envPatch.env = env;
-    g_envPatch.originalVtbl = originalVtbl;
-    g_envPatch.patchedVtbl = copy;
-    g_envPatch.installed = true;
-
-    // Publish the originals before switching the vptr: a thunk may fire on
-    // another thread as soon as the swap is visible.
-    if (has3) {
-        g_origEnvCreateController.store(slot3, std::memory_order_release);
-    }
-    if (has21) {
-        g_origEnvCreateControllerWithOptions.store(slot21,
-                                                   std::memory_order_release);
-    }
-
-    *reinterpret_cast<void***>(env) = copy;
-
-    Wh_Log(L"[p0] env=%p patched (slot3=%p valid=%d, slot21=%p valid=%d)", env,
-           slot3, has3 ? 1 : 0, slot21, has21 ? 1 : 0);
-}
-
-// `full` is false only when the UI thread was never reachable: the vptr is put
-// back so the app cannot jump into this image, but the copy and the reference
-// are deliberately kept (leaked) because freeing them could race the UI thread.
-static void P0RestoreEnvironment(bool full) {
-    std::lock_guard<std::mutex> lock(g_envPatch.mtx);
-    if (!g_envPatch.installed) {
-        Wh_Log(L"cleanup: environment not patched, nothing to restore");
-        return;
-    }
-
-    if (g_envPatch.env) {
-        void** current = *reinterpret_cast<void***>(g_envPatch.env);
-        if (current == g_envPatch.patchedVtbl) {
-            *reinterpret_cast<void***>(g_envPatch.env) =
-                g_envPatch.originalVtbl;
-            Wh_Log(L"[p0] env=%p vtable restored", g_envPatch.env);
-        } else {
-            Wh_Log(L"[p0] env=%p vptr changed externally (%p); not restoring",
-                   g_envPatch.env, current);
-        }
-
-        if (!full) {
-            Wh_Log(L"[p0] environment reference and vtable copy kept: teardown "
-                   L"did not run on the UI thread");
-            g_origEnvCreateController.store(nullptr);
-            g_origEnvCreateControllerWithOptions.store(nullptr);
-            return;
-        }
-
-        auto release = reinterpret_cast<FnRelease>(
-            P0GetRawSlot(g_envPatch.env, kSlotRelease));
-        if (release) {
-            release(g_envPatch.env);
-            Wh_Log(L"cleanup: env reference released");
-        }
-    }
-
-    delete[] g_envPatch.patchedVtbl;
-    Wh_Log(L"cleanup: env vtable copy freed");
-
-    g_envPatch.installed = false;
-    g_envPatch.env = nullptr;
-    g_envPatch.originalVtbl = nullptr;
-    g_envPatch.patchedVtbl = nullptr;
-    g_origEnvCreateController.store(nullptr);
-    g_origEnvCreateControllerWithOptions.store(nullptr);
-}
-
-// ---------------------------------------------------------------------------
-// WebView state
-// ---------------------------------------------------------------------------
-
-static std::mutex g_webViewMutex;
-static void* g_webView = nullptr;
-static EventRegistrationToken g_webMessageToken{};
-static P0MessageHandler* g_webMessageHandler = nullptr;
-static EventRegistrationToken g_navigationStartingToken{};
-static EventRegistrationToken g_navigationCompletedToken{};
-static P0NavigationStartingHandler* g_navigationStartingHandler = nullptr;
-static P0NavigationCompletedHandler* g_navigationCompletedHandler = nullptr;
-
-// Last URI seen by NavigationStarting. NavigationCompleted's args expose only
-// IsSuccess/WebErrorStatus/NavigationId, and get_Source on the webview is
-// deliberately not used, so the URI is carried over from the previous event.
-static std::mutex g_navigationMutex;
-static std::wstring g_lastNavigationUri;
-
-// One-shot: inject once more when AddScriptToExecuteOnDocumentCreated finishes
-// asynchronously after the controller path already ran its fallback.
-static std::atomic<bool> g_postAddScriptInjectionDone{false};
-
-static void P0SetLastNavigationUri(const std::wstring& uri) {
-    try {
-        std::lock_guard<std::mutex> lock(g_navigationMutex);
-        g_lastNavigationUri = uri;
-    } catch (...) {
-    }
-}
-
-static std::wstring P0GetLastNavigationUri() {
-    try {
-        std::lock_guard<std::mutex> lock(g_navigationMutex);
-        return g_lastNavigationUri;
-    } catch (...) {
-        return std::wstring();
-    }
-}
-
-// Immediate HRESULT of the AddScript call. The completion handler reports the
-// asynchronous result (and the script id), which is logged together with it.
-// ExecuteScript's immediate HRESULT travels in the handler itself
-// (P0ScriptHandler::immediateHr), so repeated injections cannot overwrite it.
-static std::atomic<unsigned long> g_addScriptHr{0xFFFFFFFFul};
-
-// Script id returned by the AddScriptToExecuteOnDocumentCreated completion. The
-// unload sequence passes it to RemoveScriptToExecuteOnDocumentCreated (slot 28)
-// so the next document cannot start the engine after the mod is gone.
-static std::mutex g_scriptIdMutex;
-static std::wstring g_scriptId;
-static std::atomic<bool> g_scriptRemoved{false};
-
-static void P0SetScriptId(const std::wstring& id) {
-    try {
-        std::lock_guard<std::mutex> lock(g_scriptIdMutex);
-        g_scriptId = id;
-    } catch (...) {
-    }
-}
-
-static std::wstring P0GetScriptId() {
-    try {
-        std::lock_guard<std::mutex> lock(g_scriptIdMutex);
-        return g_scriptId;
-    } catch (...) {
-        return std::wstring();
-    }
-}
-
-// RAII holder for a COM reference that is released through slot 2.
-struct P0ComRef {
-    void* object = nullptr;
-
-    ~P0ComRef() {
-        if (object) {
-            auto release =
-                reinterpret_cast<FnRelease>(P0GetRawSlot(object, kSlotRelease));
-            if (release) {
-                release(object);
-            }
-        }
-    }
-
-    P0ComRef() = default;
-    P0ComRef(const P0ComRef&) = delete;
-    P0ComRef& operator=(const P0ComRef&) = delete;
-};
-
-struct P0HandlerRef {
-    P0WrapperBase* handler = nullptr;
-
-    ~P0HandlerRef() {
-        if (handler) {
-            P0WrapperRelease(handler);
-        }
-    }
-
-    P0HandlerRef() = default;
-    P0HandlerRef(const P0HandlerRef&) = delete;
-    P0HandlerRef& operator=(const P0HandlerRef&) = delete;
-};
-
-static bool P0StoreWebView(void* webView,
-                           EventRegistrationToken token,
-                           P0MessageHandler* handler) {
-    std::lock_guard<std::mutex> lock(g_webViewMutex);
-    if (g_webView) {
-        return false;
-    }
-
-    auto addRef = reinterpret_cast<FnAddRef>(P0GetRawSlot(webView, kSlotAddRef));
-    if (!addRef) {
-        return false;
-    }
-    addRef(webView);
-
-    g_webView = webView;
-    g_webMessageToken = token;
-    g_webMessageHandler = handler;
-    return true;
-}
-
-// Removes the document-created script registered by AddScript. Must run on the
-// UI thread. The teardown calls it before the handlers are removed; a late
-// AddScript completion calls it afterwards through the webview reference the
-// completion handler kept alive.
-static void P0RemoveRegisteredScript(void* webView) {
-    if (!webView) {
-        return;
-    }
-    if (g_scriptRemoved.load(std::memory_order_acquire)) {
-        Wh_Log(L"[p0] AddScript script already removed");
-        return;
-    }
-    std::wstring id = P0GetScriptId();
-    if (id.empty()) {
-        Wh_Log(L"[p0] no AddScript id was captured yet; the document-created "
-               L"script installs observers and retries, so a late completion "
-               L"must still remove it");
-        return;
-    }
-    void* removeFn = nullptr;
-    if (!P0GetValidatedSlot(webView, kWebViewSlotRemoveScript, &removeFn)) {
-        Wh_Log(L"[p0] RemoveScriptToExecuteOnDocumentCreated slot invalid");
-        return;
-    }
-    HRESULT hr = reinterpret_cast<FnRemoveScript>(removeFn)(webView, id.c_str());
-    if (SUCCEEDED(hr)) {
-        g_scriptRemoved.store(true, std::memory_order_release);
-    }
-    Wh_Log(L"[p0] RemoveScriptToExecuteOnDocumentCreated id=%.200s -> %08X",
-           id.c_str(), static_cast<unsigned>(hr));
-}
-
-static void P0CleanupWebView() {
-    void* webView = nullptr;
-    EventRegistrationToken token{};
-    P0MessageHandler* handler = nullptr;
-    EventRegistrationToken navStartingToken{};
-    EventRegistrationToken navCompletedToken{};
-    P0NavigationStartingHandler* navStartingHandler = nullptr;
-    P0NavigationCompletedHandler* navCompletedHandler = nullptr;
-
-    {
-        std::lock_guard<std::mutex> lock(g_webViewMutex);
-        webView = g_webView;
-        g_webView = nullptr;
-        token = g_webMessageToken;
-        g_webMessageToken = {};
-        handler = g_webMessageHandler;
-        g_webMessageHandler = nullptr;
-        navStartingToken = g_navigationStartingToken;
-        g_navigationStartingToken = {};
-        navCompletedToken = g_navigationCompletedToken;
-        g_navigationCompletedToken = {};
-        navStartingHandler = g_navigationStartingHandler;
-        g_navigationStartingHandler = nullptr;
-        navCompletedHandler = g_navigationCompletedHandler;
-        g_navigationCompletedHandler = nullptr;
-    }
-
-    if (webView) {
-        if (navStartingToken.value != 0) {
-            void* removeFn = nullptr;
-            if (P0GetValidatedSlot(webView, kWebViewSlotRemoveNavigationStarting,
-                                   &removeFn)) {
-                HRESULT hr = reinterpret_cast<FnRemoveNavigationEventHandler>(
-                    removeFn)(webView, navStartingToken);
-                Wh_Log(L"[p0] remove_NavigationStarting token=%lld -> %08X",
-                       static_cast<long long>(navStartingToken.value),
-                       static_cast<unsigned>(hr));
-            } else {
-                Wh_Log(L"[p0] remove_NavigationStarting slot invalid");
-            }
-        }
-
-        if (navCompletedToken.value != 0) {
-            void* removeFn = nullptr;
-            if (P0GetValidatedSlot(webView,
-                                   kWebViewSlotRemoveNavigationCompleted,
-                                   &removeFn)) {
-                HRESULT hr = reinterpret_cast<FnRemoveNavigationEventHandler>(
-                    removeFn)(webView, navCompletedToken);
-                Wh_Log(L"[p0] remove_NavigationCompleted token=%lld -> %08X",
-                       static_cast<long long>(navCompletedToken.value),
-                       static_cast<unsigned>(hr));
-            } else {
-                Wh_Log(L"[p0] remove_NavigationCompleted slot invalid");
-            }
-        }
-
-        if (token.value != 0) {
-            void* removeFn = nullptr;
-            if (P0GetValidatedSlot(webView, kWebViewSlotRemoveWebMessageReceived,
-                                   &removeFn)) {
-                HRESULT hr = reinterpret_cast<FnRemoveWebMessageReceived>(
-                    removeFn)(webView, token);
-                Wh_Log(L"[p0] remove_WebMessageReceived token=%lld -> %08X",
-                       static_cast<long long>(token.value),
-                       static_cast<unsigned>(hr));
-            } else {
-                Wh_Log(L"[p0] remove_WebMessageReceived slot invalid");
-            }
-        }
-
-        auto release =
-            reinterpret_cast<FnRelease>(P0GetRawSlot(webView, kSlotRelease));
-        if (release) {
-            release(webView);
-            Wh_Log(L"[p0] WebView2 reference released");
-        }
-    }
-
-    if (handler) {
-        P0WrapperRelease(handler);
-        Wh_Log(L"[p0] message handler released");
-    }
-
-    if (navStartingHandler) {
-        P0WrapperRelease(navStartingHandler);
-        Wh_Log(L"[p0] NavigationStarting handler released");
-    }
-
-    if (navCompletedHandler) {
-        P0WrapperRelease(navCompletedHandler);
-        Wh_Log(L"[p0] NavigationCompleted handler released");
-    }
-}
-
-// Returns a referenced WebView2 pointer, or nullptr when none is stored yet.
-// The caller releases it (P0ComRef is the usual holder).
-static void* P0AcquireWebView() {
-    std::lock_guard<std::mutex> lock(g_webViewMutex);
-    void* webView = g_webView;
-    if (!webView) {
-        return nullptr;
-    }
-    auto addRef = reinterpret_cast<FnAddRef>(P0GetRawSlot(webView, kSlotAddRef));
-    if (!addRef) {
-        return nullptr;
-    }
-    addRef(webView);
-    return webView;
-}
-
 // ---------------------------------------------------------------------------
 // P1: settings, HTTP relay and the page bridge
 //
 // The page owns request building and response parsing; the mod only moves
-// bytes. Every whtr1 message is handled on the WebView2 UI thread. The HTTP
-// work runs on a small worker pool, and results travel back through a hidden
-// message-only window owned by the UI thread, so PostWebMessageAsString is
-// always called on the thread that owns the webview.
+// bytes. Every whtr1 message is handled on a dedicated dispatch thread that
+// owns a hidden message-only window. The HTTP work runs on a small worker
+// pool, and results travel back through that window so all protocol handling
+// stays serialized on one thread and never blocks Windhawk's shared extension
+// handler thread.
 //
 // The protocol is documented in docs/PROTOCOL.md. Messages are separated by
 // U+001F and the last field may contain it, so every split uses a field limit.
@@ -5222,17 +4041,10 @@ static constexpr wchar_t kP1Tag[] = L"whtr1";
 static constexpr wchar_t kP1DispatchClass[] = L"WindhawkUITranslator.P1Dispatch";
 static constexpr UINT kP1MsgDrainReplies = WM_APP + 0x51;
 static constexpr UINT kP1MsgSettingsChanged = WM_APP + 0x52;
-// Posted teardown request. Its handler runs on the UI thread, releases every
-// object this mod owns there and then signals g_p1TeardownEvent once the
-// cleanup completed and both outstanding counters are zero (on any thread). It
-// is posted, not sent: the UI thread's own message loop keeps dispatching
-// WebView2 completions after the handler returns, and those completions are
-// what release the last wrappers.
-static constexpr UINT kP1MsgTeardown = WM_APP + 0x53;
 // Destroys the dispatch window. Wh_ModBeforeUninit sends it with SendMessageW
-// as the last step. The handler sets g_p1DestroyCompleted only when the window
-// and its class are gone; the sender checks that flag before it treats the
-// teardown as finished.
+// after stopping workers and unregistering the extension. The handler drains
+// queued replies and extension messages, destroys the window, unregisters its
+// class, sets g_p1DestroyCompleted and posts WM_QUIT to end the pump loop.
 static constexpr UINT kP1MsgDestroyWindow = WM_APP + 0x54;
 // A message from the UI extension port, marshalled from Windhawk's extension
 // handler thread to the dispatch thread. lParam is a heap std::wstring*.
@@ -6054,13 +4866,13 @@ static void P1ClearKeyCache() {
 }
 
 // ---------------------------------------------------------------------------
-// UI-thread dispatcher
+// Dispatch-thread message window
 //
-// Win32 marshalling: the window is created on the WebView2 UI thread, workers
-// only PostMessage to it, and the window procedure runs on the UI thread. A
-// message-only window is never visible and is not enumerated. The class is
-// registered against the mod's own module, so the window procedure cannot be
-// resolved from another image.
+// Win32 marshalling: the window is created on the dedicated dispatch thread,
+// workers and Windhawk's extension handler only PostMessage to it, and the
+// window procedure runs on the dispatch thread. A message-only window is never
+// visible and is not enumerated. The class is registered against the mod's own
+// module, so the window procedure cannot be resolved from another image.
 // ---------------------------------------------------------------------------
 
 static std::atomic<HWND> g_p1DispatchWindow{nullptr};
@@ -6110,9 +4922,8 @@ static void P1NoteUiThread() {
 }
 
 static void P1DrainRepliesOnUiThread(bool postReplies);
-static void P1PushSettingsToAll(const wchar_t* reason);
-static void P1RunTeardownOnUiThread();
-static void P1HandleMessage(void* sender, const std::wstring& text);
+static void P1PushSettings(const wchar_t* reason);
+static void P1HandleMessage(const std::wstring& text);
 
 // ---------------------------------------------------------------------------
 // Windhawk UI extension channel (Windhawk 2.0.0-beta.1 and newer)
@@ -6120,16 +4931,13 @@ static void P1HandleMessage(void* sender, const std::wstring& text);
 // windhawk-ui.exe exports WhUiExtensionRegister/PostMessage/Unregister so a
 // mod can run a script in the main window without touching WebView2 internals:
 // the script runs in every document once it is parsed, and in the current one
-// at once if it already is. This also covers the cases the WebView2 hook misses,
-// when the environment was created before the mod loaded (the UI and the
-// Windhawk service starting together, or the mod being reloaded while the UI
-// is running).
+// at once if it already is, covering late-load, reload and hot-reload.
 //
-// The extension's message handler runs on a Windhawk thread without a message
-// loop, so a dedicated thread with the dispatch window stands in for the
-// WebView2 UI thread: P1HandleMessage, the HTTP workers' replies and settings
-// changes all run on it as before, and it exits when the dispatch window is
-// destroyed.
+// Windhawk invokes every extension's message handler on one shared thread, so
+// the handler only copies the message and posts it to a dedicated dispatch
+// thread that owns the message-only window. P1HandleMessage, HTTP worker
+// replies and settings pushes all run on that thread, and it exits when the
+// dispatch window is destroyed.
 // ---------------------------------------------------------------------------
 
 using WhUiExtensionMessageHandler = void (*)(void* context,
@@ -6149,7 +4957,6 @@ static std::atomic<bool> g_p1LogMalformed{false};
 static std::atomic<bool> g_p1LogUnknownKind{false};
 static std::atomic<bool> g_p1LogCachePutRejected{false};
 
-static std::atomic<bool> g_p1UiExtensionMode{false};
 static std::atomic<unsigned long long> g_p1UiExtensionId{0};
 static FnWhUiExtensionPostMessage g_p1WhUiExtensionPostMessage = nullptr;
 static FnWhUiExtensionUnregister g_p1WhUiExtensionUnregister = nullptr;
@@ -6160,33 +4967,14 @@ static std::atomic<bool> g_p1ExtensionPumpReady{false};
 static bool P1EnsureDispatchWindow();
 static void P1BlockUnload(const wchar_t* reason);
 
-static bool P1UsingUiExtension() {
-    return g_p1UiExtensionMode.load(std::memory_order_acquire);
-}
-
-// Hands a protocol message to the page. With the UI extension channel the
-// message goes through the extension's port; otherwise it is the WebView2 web
-// message on the webview that sent the request.
-static HRESULT P1PostTextToPage(void* webView, const std::wstring& text) {
-    if (P1UsingUiExtension()) {
-        FnWhUiExtensionPostMessage post = g_p1WhUiExtensionPostMessage;
-        unsigned long long id =
-            g_p1UiExtensionId.load(std::memory_order_acquire);
-        if (!post || !id) {
-            return E_FAIL;
-        }
-        return post(id, text.c_str(), text.size()) ? S_OK : E_FAIL;
+// Hands a protocol message to the page through the UI extension port.
+static bool P1PostTextToPage(const std::wstring& text) {
+    FnWhUiExtensionPostMessage post = g_p1WhUiExtensionPostMessage;
+    unsigned long long id = g_p1UiExtensionId.load(std::memory_order_acquire);
+    if (!post || !id) {
+        return false;
     }
-    if (!webView) {
-        return E_INVALIDARG;
-    }
-    void* postFn = nullptr;
-    if (!P0GetValidatedSlot(webView, kWebViewSlotPostWebMessageAsString,
-                            &postFn)) {
-        return E_NOINTERFACE;
-    }
-    return reinterpret_cast<FnPostWebMessageAsString>(postFn)(webView,
-                                                              text.c_str());
+    return post(id, text.c_str(), text.size()) != 0;
 }
 
 // Runs on Windhawk's extension handler thread: copy the message and hand it to
@@ -6335,12 +5123,11 @@ static void P1AbortExtensionPump() {
     }
 }
 
-enum class P1ExtensionInit : int { NotAvailable, Started, Failed };
-
-static P1ExtensionInit P1TryInitUiExtension() {
+static bool P1InitUiExtension() {
     HMODULE host = GetModuleHandleW(nullptr);
     if (!host) {
-        return P1ExtensionInit::NotAvailable;
+        Wh_Log(L"[p0] GetModuleHandleW(nullptr) failed (%lu)", GetLastError());
+        return false;
     }
     auto registerFn = reinterpret_cast<FnWhUiExtensionRegister>(
         GetProcAddress(host, "WhUiExtensionRegister"));
@@ -6349,35 +5136,33 @@ static P1ExtensionInit P1TryInitUiExtension() {
     auto unregisterFn = reinterpret_cast<FnWhUiExtensionUnregister>(
         GetProcAddress(host, "WhUiExtensionUnregister"));
     if (!registerFn || !postFn || !unregisterFn) {
-        return P1ExtensionInit::NotAvailable;
+        Wh_Log(L"[p0] windhawk-ui.exe does not export the UI extension channel "
+               L"(Windhawk 2.0.0-beta.1 or newer is required)");
+        return false;
     }
     if (!P1StartExtensionPump()) {
-        return P1ExtensionInit::Failed;
+        return false;
     }
-    // Publish the function pointers and mode before registering: Windhawk may
-    // invoke P1ExtensionMessageHandler before WhUiExtensionRegister returns,
-    // and the dispatch thread needs them ready to answer that first message.
+    // Publish the function pointers before registering: Windhawk may invoke
+    // P1ExtensionMessageHandler before WhUiExtensionRegister returns, and the
+    // dispatch thread needs them ready to answer that first message.
     g_p1WhUiExtensionPostMessage = postFn;
     g_p1WhUiExtensionUnregister = unregisterFn;
     g_p1UiExtensionId.store(0, std::memory_order_release);
-    g_p1UiExtensionMode.store(true, std::memory_order_release);
 
     unsigned long long id =
         registerFn(kP0Js, &P1ExtensionMessageHandler, nullptr);
     if (!id) {
         Wh_Log(L"[p0] WhUiExtensionRegister returned 0");
-        g_p1UiExtensionMode.store(false, std::memory_order_release);
         g_p1UiExtensionId.store(0, std::memory_order_release);
         P1AbortExtensionPump();
         g_p1WhUiExtensionPostMessage = nullptr;
         g_p1WhUiExtensionUnregister = nullptr;
-        return P1ExtensionInit::Failed;
+        return false;
     }
     g_p1UiExtensionId.store(id, std::memory_order_release);
-    Wh_Log(L"[p0] using the Windhawk UI extension channel (id=%llu); the "
-           L"WebView2 environment hook is not installed",
-           id);
-    return P1ExtensionInit::Started;
+    Wh_Log(L"[p0] registered Windhawk UI extension channel (id=%llu)", id);
+    return true;
 }
 
 static LRESULT CALLBACK P1DispatchWndProc(HWND hwnd,
@@ -6407,24 +5192,14 @@ static LRESULT CALLBACK P1DispatchWndProc(HWND hwnd,
                 P1DrainRepliesOnUiThread(true);
                 if (g_p1SettingsDirty.exchange(false) &&
                     g_p1PageReady.load()) {
-                    P1PushSettingsToAll(L"settings-changed");
+                    P1PushSettings(L"settings-changed");
                 }
-                return 0;
-            case kP1MsgTeardown:
-                if (g_p1Lifecycle.load(std::memory_order_acquire) !=
-                    P1Lifecycle::Stopping) {
-                    return 0;
-                }
-                P1RunTeardownOnUiThread();
                 return 0;
             case kP1MsgDestroyWindow: {
                 if (g_p1Lifecycle.load(std::memory_order_acquire) !=
                     P1Lifecycle::Stopping) {
                     return 0;
                 }
-                // A late AddScript completion or finalizer can queue a release
-                // and post kP1MsgDrainReplies; a sent message can overtake that
-                // posted one, so drain once before the window goes away.
                 P1DrainRepliesOnUiThread(false);
 
                 // Drain any queued extension messages before destroying the
@@ -6486,7 +5261,7 @@ static LRESULT CALLBACK P1DispatchWndProc(HWND hwnd,
                 auto* text = reinterpret_cast<std::wstring*>(lParam);
                 if (text) {
                     if (P1IsRunning()) {
-                        P1HandleMessage(nullptr, *text);
+                        P1HandleMessage(*text);
                     }
                     delete text;
                 }
@@ -6661,7 +5436,7 @@ static void P1RequestSettingsPush() {
     if (uiThread != 0 && GetCurrentThreadId() == uiThread) {
         if (g_p1PageReady.load()) {
             g_p1SettingsDirty.store(false);
-            P1PushSettingsToAll(L"settings-changed");
+            P1PushSettings(L"settings-changed");
         }
         return;
     }
@@ -6670,89 +5445,6 @@ static void P1RequestSettingsPush() {
     if (window) {
         PostMessageW(window, kP1MsgSettingsChanged, 0, 0);
     }
-}
-
-// Runs steps 1-4 of the teardown on the WebView2 UI thread, inside the
-// dispatch window's WndProc. It sets g_p1TeardownCompleted only after
-// P0RestoreEnvironment(true) returned, then asks P1MaybeSignalTeardownLocked to
-// signal g_p1TeardownEvent if both counters are already zero; that signal does
-// not depend on the calling thread. There is no message pump and no window
-// destroy here: the UI thread's own message loop keeps dispatching WebView2
-// completions after this function returns, and those completions release the
-// last wrappers and held AddScript references.
-static void P1RunTeardownOnUiThread() {
-    if (g_p1TeardownInProgress.load(std::memory_order_acquire)) {
-        // A second teardown request is a no-op; the first one owns the work.
-        Wh_Log(L"[p1] duplicate teardown request ignored: teardown already in "
-               L"progress");
-        return;
-    }
-    g_p1TeardownInProgress.store(true, std::memory_order_release);
-    Wh_Log(L"[p1] UI-thread teardown started");
-
-    try {
-        // Queued worker references are released here, on the UI thread, before
-        // the webview itself goes away.
-        P1DrainRepliesOnUiThread(false);
-
-        if (!P1UsingUiExtension()) {
-            void* webView = P0AcquireWebView();
-            P0ComRef webViewRef;
-            webViewRef.object = webView;
-
-            // 1) The page restores every translated text and stops; it must
-            //    not call into the mod again. No completion handler is needed.
-            if (webView) {
-                void* postFn = nullptr;
-                if (P0GetValidatedSlot(
-                        webView, kWebViewSlotPostWebMessageAsString,
-                        &postFn)) {
-                    std::wstring message = kP1Tag;
-                    message.push_back(0x1f);
-                    message += L"teardown";
-                    HRESULT hr =
-                        reinterpret_cast<FnPostWebMessageAsString>(postFn)(
-                            webView, message.c_str());
-                    if (FAILED(hr)) {
-                        Wh_Log(L"[p1] teardown message could not be posted "
-                               L"(%08X)",
-                               static_cast<unsigned>(hr));
-                    }
-                } else {
-                    Wh_Log(L"[p1] teardown message skipped: post slot invalid");
-                }
-
-                // 2) The document-created script is removed by the id its
-                //    AddScript completion returned. If the completion has not
-                //    arrived yet, the completion itself removes the script
-                //    when it runs; the AddScript reference counter keeps the
-                //    engine thread waiting until that happened.
-                P0RemoveRegisteredScript(webView);
-            }
-
-            // 3) Navigation and web-message handlers are removed and every
-            //    stored reference is released.
-            P0CleanupWebView();
-
-            // 4) The environment vtable is restored before anything else can
-            //    call into this image.
-            P0RestoreEnvironment(true);
-        }
-    } catch (...) {
-        // The cleanup is incomplete. No completion flag is set, so the engine
-        // thread keeps waiting; nothing here can pretend the callbacks are
-        // gone.
-        Wh_Log(L"[p1] exception during the UI-thread teardown");
-        return;
-    }
-
-    g_p1TeardownCompleted.store(true, std::memory_order_release);
-
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    P1MaybeSignalTeardownLocked();
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-
-    Wh_Log(L"[p1] UI-thread teardown complete");
 }
 
 // Blocks until no dispatch-window creation is in flight. Wh_ModBeforeUninit
@@ -6787,20 +5479,11 @@ static void P1BlockUnload(const wchar_t* reason) {
     Sleep(INFINITE);
 }
 
-// Called from Wh_ModBeforeUninit (engine thread) after the state became
-// Stopping and P1WaitForDispatchCreation returned. It asks the UI thread for
-// the teardown, waits until no wrapper and no held AddScript reference is left
-// (then, after an off-thread release, sleeps out a 2 s grace measured from that
-// release), and only then destroys the dispatch window with a blocking
-// SendMessageW.
-//
-// The send proves that the UI thread's own message loop dispatched the destroy
-// handler and came back to the sender after the teardown handler completed.
-// Because this module's entry points do not pump messages, the UI thread cannot
-// be inside one when it returns here. It does not prove that every outer stack
-// in this image has exited; the callback counters cover the callback frames, and
-// the grace covers an off-thread release, which they cannot prove.
-static void P1TeardownUiThread() {
+// Called from Wh_ModBeforeUninit after workers are joined and the UI extension
+// is unregistered. Destroys the dispatch window with a blocking SendMessageW,
+// which drains any remaining queued replies/messages, unregisters the window
+// class and posts WM_QUIT so the pump thread exits.
+static void P1TeardownDispatchThread() {
     if (g_p1Lifecycle.load(std::memory_order_acquire) == P1Lifecycle::Stopped) {
         return;
     }
@@ -6811,25 +5494,8 @@ static void P1TeardownUiThread() {
     ReleaseSRWLockExclusive(&g_p1DispatchLock);
 
     if (!window) {
-        // No creation is in flight (Wh_ModBeforeUninit waited for it), so
-        // either none was ever admitted or the creator cancelled its own
-        // window when it saw Stopping. A wrapper is handed to WebView2 only
-        // after the window is Ready, so there is nothing to tear down.
-        // P0RestoreEnvironment is defensive: it is a no-op when no environment
-        // was patched.
         Wh_Log(L"[p1] no dispatch window is published at unload (no creation "
                L"in flight); nothing to tear down");
-        try {
-            P0RestoreEnvironment(false);
-        } catch (...) {
-            Wh_Log(L"[p1] exception while restoring the environment without a "
-                   L"dispatch window");
-            P1BlockUnload(
-                L"restoring the environment without a dispatch window failed");
-        }
-        // The creator may have destroyed its window but failed to unregister
-        // the class. Any thread may unregister a class, so retry here; a class
-        // still pointing into this image blocks the unload.
         if (g_p1DispatchClassRegistered.load(std::memory_order_acquire)) {
             bool unregistered = false;
             if (g_modModule) {
@@ -6850,78 +5516,12 @@ static void P1TeardownUiThread() {
         return;
     }
 
-    if (!g_p1TeardownEvent) {
-        P1BlockUnload(L"the teardown event is missing");
-    }
-
-    long callbacks = 0;
-    long addScriptRefs = 0;
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    g_p1TeardownRequested.store(true, std::memory_order_release);
-    callbacks = g_p0OutstandingCallbacks;
-    addScriptRefs = g_p0OutstandingAddScriptRefs;
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-
-    Wh_Log(L"[p1] UI-thread teardown requested (window=%p outstanding=%ld "
-           L"addScriptRefs=%ld)",
-           window, callbacks, addScriptRefs);
-
-    if (!PostMessageW(window, kP1MsgTeardown, 0, 0)) {
-        // A posted message that never arrives would leave the wait below
-        // forever, so fall back to a blocking send. The handler runs on the UI
-        // thread either way.
-        Wh_Log(L"[p1] teardown message could not be posted (%lu); sending it "
-               L"instead",
-               GetLastError());
-        SendMessageW(window, kP1MsgTeardown, 0, 0);
-        if (!IsWindow(window)) {
-            P1BlockUnload(
-                L"the dispatch window is gone before the teardown ran");
-        }
-    }
-    // The event is signalled as soon as the teardown completed and both
-    // counters are zero, on any thread, so a slow teardown or a pending
-    // completion still ends this wait when it finishes. A completion that never
-    // fires leaves the event unsignalled, and this waits forever.
-    DWORD wait = WaitForSingleObject(g_p1TeardownEvent, INFINITE);
-    if (wait != WAIT_OBJECT_0) {
-        Wh_Log(L"[p1] WaitForSingleObject(teardown event) returned %lu", wait);
-        P1BlockUnload(L"waiting for the teardown event failed");
-    }
-
-    // An off-thread release latches g_p1ReleaseOffThread. The zero counters
-    // show that the tracked references were released and their finalizers ran,
-    // not that the function that performed the last Release has returned, so
-    // the unload waits out a 2 s grace measured from that release. It is a
-    // delay after the wait, not a proof; the rest of that frame is a handful of
-    // instructions, and the gap is accepted and logged as a defect.
-    if (g_p1ReleaseOffThread.load(std::memory_order_acquire)) {
-        ULONGLONG lastRelease =
-            g_p1LastOffThreadReleaseTick.load(std::memory_order_acquire);
-        if (lastRelease != 0) {
-            ULONGLONG now = GetTickCount64();
-            ULONGLONG elapsed = now >= lastRelease ? now - lastRelease : 0;
-            if (elapsed < 2000) {
-                Sleep(static_cast<DWORD>(2000 - elapsed));
-            }
-        }
-        Wh_Log(L"[p1] DEFECT: a wrapper was released off the UI thread; "
-               L"continuing after the 2 s grace measured from that release");
-    }
-
-    AcquireSRWLockExclusive(&g_p0OutstandingLock);
-    callbacks = g_p0OutstandingCallbacks;
-    addScriptRefs = g_p0OutstandingAddScriptRefs;
-    ReleaseSRWLockExclusive(&g_p0OutstandingLock);
-    Wh_Log(L"[p1] teardown wait complete (outstanding=%ld addScriptRefs=%ld); "
-           L"destroying the dispatch window",
-           callbacks, addScriptRefs);
-
+    Wh_Log(L"[p1] destroying dispatch window (%p)", window);
     SendMessageW(window, kP1MsgDestroyWindow, 0, 0);
     if (!g_p1DestroyCompleted.load(std::memory_order_acquire)) {
         P1BlockUnload(L"the dispatch window could not be destroyed");
     }
-    Wh_Log(L"[p1] UI-thread teardown returned");
+    Wh_Log(L"[p1] dispatch window teardown returned");
 }
 
 // ---------------------------------------------------------------------------
@@ -6936,7 +5536,6 @@ struct P1HttpRequest {
     unsigned long long timeoutMs = 20000;
     std::string apiKey;       // never passed to a log call; header only
     std::wstring apiKeyHost;  // lower-case host the key is allowed for
-    void* webView = nullptr;  // owned reference, released on the UI thread
 };
 
 struct P1HttpReply {
@@ -6944,10 +5543,6 @@ struct P1HttpReply {
     int status = 0;
     unsigned long error = 0;
     std::string body;
-    void* webView = nullptr;  // owned reference, released on the UI thread
-    // True for a queue item that only carries a webview reference to release
-    // on the UI thread (a worker or the engine thread must never release one).
-    bool releaseOnly = false;
 };
 
 // Pool lifecycle. The state is changed under g_p1HttpLock; the join itself is
@@ -6976,69 +5571,6 @@ static std::atomic<bool> g_p1WorkerStopFailed{false};
 static SRWLOCK g_p1ReplyLock = SRWLOCK_INIT;
 static std::deque<P1HttpReply*> g_p1ReplyQueue;
 
-static void P1ReleaseWebViewRef(void* webView) {
-    if (!webView) {
-        return;
-    }
-    auto release =
-        reinterpret_cast<FnRelease>(P0GetRawSlot(webView, kSlotRelease));
-    if (release) {
-        release(webView);
-    }
-}
-
-// Queues a webview reference for release on the UI thread. Used by workers and
-// by the engine thread; the reply drain releases it. If the queue cannot be
-// reached the reference is deliberately leaked rather than released on the
-// wrong thread.
-static void P1QueueWebViewRelease(void* webView) {
-    if (!webView) {
-        return;
-    }
-    auto* item = new (std::nothrow) P1HttpReply();
-    if (!item) {
-        Wh_Log(L"[p1] out of memory while queueing a webview release; the "
-               L"reference is leaked");
-        return;
-    }
-    item->releaseOnly = true;
-    item->webView = webView;
-
-    bool stored = false;
-    AcquireSRWLockExclusive(&g_p1ReplyLock);
-    try {
-        g_p1ReplyQueue.push_back(item);
-        stored = true;
-    } catch (...) {
-    }
-    ReleaseSRWLockExclusive(&g_p1ReplyLock);
-
-    if (!stored) {
-        Wh_Log(L"[p1] reply queue rejected a webview release; the reference is "
-               L"leaked");
-        delete item;
-        return;
-    }
-    P1WakeUi();
-}
-
-// Transfers the webview reference held by an AddScript completion handler to
-// the UI thread's release queue. Called from the completion and from the
-// handler finalizer, both on the UI thread under the WebView2 contract; it
-// never calls Release directly.
-static void P0ReleaseScriptWebView(P0ScriptHandler* handler) {
-    if (!handler || !handler->webView) {
-        return;
-    }
-    void* webView = handler->webView;
-    handler->webView = nullptr;
-    P1QueueWebViewRelease(webView);
-    // The decrement is the teardown notification: it latches an off-UI-thread
-    // release, and when it empties the counters P1MaybeSignalTeardownLocked
-    // signals the event if the teardown completed.
-    P0CountAddScriptRefReleased();
-}
-
 static std::wstring P1BuildHttpReplyMessage(unsigned long long id,
                                            int status,
                                            unsigned long error,
@@ -7059,24 +5591,18 @@ static std::wstring P1BuildHttpReplyMessage(unsigned long long id,
     return text;
 }
 
-static void P1PostHttpReply(void* webView,
-                            unsigned long long id,
+static void P1PostHttpReply(unsigned long long id,
                             int status,
                             unsigned long error,
                             const std::string& bodyUtf8) {
-    if (!webView && !P1UsingUiExtension()) {
-        return;
-    }
     std::wstring text = P1BuildHttpReplyMessage(id, status, error, bodyUtf8);
-    HRESULT hr = P1PostTextToPage(webView, text);
-    if (FAILED(hr)) {
-        Wh_Log(L"[p1] http reply id=%llu could not be posted (hr=%08X)", id,
-               static_cast<unsigned>(hr));
+    if (!P1PostTextToPage(text)) {
+        Wh_Log(L"[p1] http reply id=%llu could not be posted", id);
     }
 }
 
-// Runs on the UI thread. `postReplies` is false while Stopping: the page is
-// going away, only the webview references still have to be released here.
+// Runs on the dispatch thread. `postReplies` is false while Stopping so
+// remaining replies are discarded cleanly.
 static void P1DrainRepliesOnUiThread(bool postReplies) {
     std::deque<P1HttpReply*> replies;
     AcquireSRWLockExclusive(&g_p1ReplyLock);
@@ -7087,16 +5613,15 @@ static void P1DrainRepliesOnUiThread(bool postReplies) {
         if (!reply) {
             continue;
         }
-        if (postReplies && !reply->releaseOnly) {
+        if (postReplies) {
             try {
-                P1PostHttpReply(reply->webView, reply->id, reply->status,
-                                reply->error, reply->body);
+                P1PostHttpReply(reply->id, reply->status, reply->error,
+                                reply->body);
             } catch (...) {
                 Wh_Log(L"[p1] exception while posting http reply id=%llu",
                        reply->id);
             }
         }
-        P1ReleaseWebViewRef(reply->webView);
         delete reply;
     }
 }
@@ -7115,7 +5640,6 @@ static P1HttpReply* P1PerformHttp(const P1HttpRequest* request) {
         return nullptr;
     }
     reply->id = request->id;
-    reply->webView = request->webView;
 
     unsigned long long started = GetTickCount64();
     std::wstring hostForLog = L"(invalid)";
@@ -7379,10 +5903,7 @@ static DWORD WINAPI P1HttpWorkerProc(void*) {
         // that was already in flight runs to completion. Its WinHTTP timeouts
         // are per phase, not a total deadline.
         if (!request || !P1IsRunning()) {
-            if (request) {
-                P1QueueWebViewRelease(request->webView);
-                delete request;
-            }
+            delete request;
             continue;
         }
 
@@ -7392,18 +5913,12 @@ static DWORD WINAPI P1HttpWorkerProc(void*) {
         } catch (...) {
             reply = nullptr;
         }
+        delete request;
         if (!reply) {
-            // P1PerformHttp failed before taking over the webview reference.
-            P1QueueWebViewRelease(request->webView);
-            delete request;
             continue;
         }
-        delete request;
 
-        // A request that finished after Stopping is never answered; only its
-        // webview reference is handed to the UI thread for release.
         if (!P1IsRunning()) {
-            P1QueueWebViewRelease(reply->webView);
             delete reply;
             continue;
         }
@@ -7420,9 +5935,7 @@ static DWORD WINAPI P1HttpWorkerProc(void*) {
         if (stored) {
             P1WakeUi();
         } else {
-            // Cannot queue: leak the reference instead of releasing it here.
-            Wh_Log(L"[p1] reply queue rejected an http reply; its webview "
-                   L"reference is leaked");
+            Wh_Log(L"[p1] reply queue rejected an http reply");
             delete reply;
         }
     }
@@ -7563,13 +6076,8 @@ static bool P1StopHttpWorkers() {
     ReleaseSRWLockExclusive(&g_p1HttpLock);
     WakeAllConditionVariable(&g_p1HttpCv);
 
-    // Pending requests never ran: their webview references go to the UI
-    // thread's release queue, never to Release on this thread.
     for (P1HttpRequest* request : pending) {
-        if (request) {
-            P1QueueWebViewRelease(request->webView);
-            delete request;
-        }
+        delete request;
     }
 
     bool stopped = true;
@@ -7601,9 +6109,6 @@ static bool P1StopHttpWorkers() {
     WakeAllConditionVariable(&g_p1HttpCv);
     ReleaseSRWLockExclusive(&g_p1HttpLock);
 
-    // The reply queue is drained by the UI thread, which releases the webview
-    // references there. If it is never drained those references leak, which is
-    // still safer than releasing them here.
     P1WakeUi();
     return stopped;
 }
@@ -7630,8 +6135,8 @@ static bool P1ConsumeClearCache(bool requested) {
     return true;
 }
 
-static void P1PushSettingsToWebView(void* webView, const wchar_t* reason) {
-    if (!P1IsRunning() || (!webView && !P1UsingUiExtension())) {
+static void P1PushSettings(const wchar_t* reason) {
+    if (!P1IsRunning()) {
         return;
     }
 
@@ -7656,29 +6161,12 @@ static void P1PushSettingsToWebView(void* webView, const wchar_t* reason) {
     message.push_back(0x1f);
     message += json;
 
-    HRESULT hr = P1PostTextToPage(webView, message);
+    bool posted = P1PostTextToPage(message);
     Wh_Log(L"[p1] settings pushed (%s): targetLang=%s provider=%s key=%s "
-           L"clearCache=%d hr=%08X",
+           L"clearCache=%d ok=%d",
            reason ? reason : L"?", snapshot.targetLang.c_str(),
            snapshot.provider.c_str(), key.source.c_str(),
-           clearCache ? 1 : 0, static_cast<unsigned>(hr));
-}
-
-static void P1PushSettingsToAll(const wchar_t* reason) {
-    if (!P1IsRunning()) {
-        return;
-    }
-    if (P1UsingUiExtension()) {
-        P1PushSettingsToWebView(nullptr, reason);
-        return;
-    }
-    void* webView = P0AcquireWebView();
-    if (!webView) {
-        return;
-    }
-    P0ComRef webViewRef;
-    webViewRef.object = webView;
-    P1PushSettingsToWebView(webView, reason);
+           clearCache ? 1 : 0, posted ? 1 : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -8293,12 +6781,11 @@ static void P1HandleJsLog(const std::wstring& text) {
     Wh_Log(L"[js] %s", line.c_str());
 }
 
-static void P1RejectHttp(void* webView,
-                         unsigned long long id,
+static void P1RejectHttp(unsigned long long id,
                          const wchar_t* reason,
                          unsigned long error) {
     Wh_Log(L"[p1] http rejected id=%llu: %s", id, reason);
-    P1PostHttpReply(webView, id, 0, error, std::string());
+    P1PostHttpReply(id, 0, error, std::string());
 }
 
 // The relay accepts exactly two endpoints: Microsoft's Edge translation
@@ -8356,7 +6843,7 @@ static bool P1IsAllowedHttpUrl(const std::wstring& url,
     return parts.path == expectedPath;
 }
 
-static void P1HandleHttp(void* sender, const std::wstring& rest) {
+static void P1HandleHttp(const std::wstring& rest) {
     // Fields after the kind: requestId, method, url, body. The body is last and
     // may itself contain the separator, hence the field limit.
     std::vector<std::wstring> head;
@@ -8379,26 +6866,26 @@ static void P1HandleHttp(void* sender, const std::wstring& rest) {
 
     std::wstring method = head[1];
     if (method.empty() || method.size() > 16) {
-        P1RejectHttp(sender, id, L"bad method", ERROR_INVALID_PARAMETER);
+        P1RejectHttp(id, L"bad method", ERROR_INVALID_PARAMETER);
         return;
     }
     for (wchar_t& ch : method) {
         ch = P1AsciiUpper(ch);
     }
     if (method != L"GET" && method != L"POST") {
-        P1RejectHttp(sender, id, L"unsupported method", ERROR_INVALID_PARAMETER);
+        P1RejectHttp(id, L"unsupported method", ERROR_INVALID_PARAMETER);
         return;
     }
 
     const std::wstring& url = head[2];
     if (url.size() > kP1MaxUrlChars) {
-        P1RejectHttp(sender, id, L"url too long", ERROR_INVALID_PARAMETER);
+        P1RejectHttp(id, L"url too long", ERROR_INVALID_PARAMETER);
         return;
     }
 
     const std::wstring& bodyWide = head[3];
     if (bodyWide.size() > kP1MaxBodyBytes) {
-        P1RejectHttp(sender, id, L"body too large", ERROR_INVALID_PARAMETER);
+        P1RejectHttp(id, L"body too large", ERROR_INVALID_PARAMETER);
         return;
     }
     if (method == L"GET" && !bodyWide.empty()) {
@@ -8407,7 +6894,7 @@ static void P1HandleHttp(void* sender, const std::wstring& rest) {
 
     P1SettingsSnapshot snapshot = P1GetSettingsSnapshot();
     if (!P1IsAllowedHttpUrl(url, snapshot)) {
-        P1RejectHttp(sender, id, L"url is not an allowed endpoint",
+        P1RejectHttp(id, L"url is not an allowed endpoint",
                      ERROR_INVALID_PARAMETER);
         return;
     }
@@ -8416,7 +6903,7 @@ static void P1HandleHttp(void* sender, const std::wstring& rest) {
     if (method != L"GET") {
         body = P1WideToUtf8(bodyWide);
         if (body.size() > kP1MaxBodyBytes) {
-            P1RejectHttp(sender, id, L"body too large after utf-8 encoding",
+            P1RejectHttp(id, L"body too large after utf-8 encoding",
                          ERROR_INVALID_PARAMETER);
             return;
         }
@@ -8426,7 +6913,7 @@ static void P1HandleHttp(void* sender, const std::wstring& rest) {
 
     auto* request = new (std::nothrow) P1HttpRequest();
     if (!request) {
-        P1RejectHttp(sender, id, L"out of memory for the request",
+        P1RejectHttp(id, L"out of memory for the request",
                      ERROR_NOT_ENOUGH_MEMORY);
         return;
     }
@@ -8439,36 +6926,17 @@ static void P1HandleHttp(void* sender, const std::wstring& rest) {
     request->apiKey = key.key;
     request->apiKeyHost = key.host;
 
-    if (P1UsingUiExtension()) {
-        // The extension port is process-local and needs no webview reference.
-        request->webView = nullptr;
-    } else {
-        auto addRef =
-            reinterpret_cast<FnAddRef>(P0GetRawSlot(sender, kSlotAddRef));
-        if (!addRef) {
-            delete request;
-            P1RejectHttp(sender, id, L"no AddRef slot on the webview",
-                         ERROR_INVALID_HANDLE);
-            return;
-        }
-        addRef(sender);
-        request->webView = sender;
-    }
-
     if (!P1EnqueueHttpRequest(request)) {
-        P1ReleaseWebViewRef(request->webView);
         delete request;
-        P1RejectHttp(sender, id, L"http queue is busy", ERROR_BUSY);
+        P1RejectHttp(id, L"http queue is busy", ERROR_BUSY);
     }
 }
 
-static void P1HandleMessage(void* sender, const std::wstring& text) {
+static void P1HandleMessage(const std::wstring& text) {
     P1NoteUiThread();
     if (!P1IsRunning()) {
         return;
     }
-    // The dispatch window is a prerequisite for injection, so it must exist
-    // here; without it replies and teardown could not reach the UI thread.
     if (!P1EnsureDispatchWindow()) {
         if (!g_p1DispatchFailureLogged.exchange(true)) {
             Wh_Log(L"[p1] dispatch window unavailable; page messages are "
@@ -8479,7 +6947,7 @@ static void P1HandleMessage(void* sender, const std::wstring& text) {
     P1DrainRepliesOnUiThread(true);
 
     if (g_p1SettingsDirty.exchange(false) && g_p1PageReady.load()) {
-        P1PushSettingsToAll(L"deferred");
+        P1PushSettings(L"deferred");
     }
 
     if (text.size() > kP1MaxMessageChars) {
@@ -8506,7 +6974,7 @@ static void P1HandleMessage(void* sender, const std::wstring& text) {
     if (kind == L"settings?") {
         g_p1PageReady.store(true);
         Wh_Log(L"[p1] settings requested (page ready)");
-        P1PushSettingsToWebView(sender, L"settings?");
+        P1PushSettings(L"settings?");
         return;
     }
 
@@ -8518,7 +6986,7 @@ static void P1HandleMessage(void* sender, const std::wstring& text) {
 
     if (kind == L"http") {
         g_p1PageReady.store(true);
-        P1HandleHttp(sender, rest);
+        P1HandleHttp(rest);
         return;
     }
 
@@ -8555,10 +7023,8 @@ static void P1HandleMessage(void* sender, const std::wstring& text) {
             reply.push_back(0x1f);
             reply += value;
         }
-        HRESULT hr = P1PostTextToPage(sender, reply);
-        if (FAILED(hr)) {
-            Wh_Log(L"[p1] cache reply could not be posted (%08X)",
-                   static_cast<unsigned>(hr));
+        if (!P1PostTextToPage(reply)) {
+            Wh_Log(L"[p1] cache reply could not be posted");
         }
         return;
     }
@@ -8603,921 +7069,11 @@ static void P1HandleMessage(void* sender, const std::wstring& text) {
     }
 }
 
-// Runs the P0 script in the webview's current document. `label` must be a
-// string literal: the completion handler stores the pointer and runs later.
-// `when`, when not null, labels the log line with the injection path.
-static HRESULT P0ExecuteScript(void* webView,
-                               const wchar_t* label,
-                               const wchar_t* when) {
-    if (!webView) {
-        Wh_Log(L"[p0] ExecuteScript(%s) skipped: no webview", label);
-        return E_POINTER;
-    }
-
-    void* executeScriptFn = nullptr;
-    if (!P0GetValidatedSlot(webView, kWebViewSlotExecuteScript,
-                            &executeScriptFn)) {
-        Wh_Log(L"[p0] ExecuteScript(%s) skipped: slot invalid", label);
-        return E_FAIL;
-    }
-
-    P0ScriptHandler* handler = P0CreateScriptHandler(label);
-    if (!handler) {
-        Wh_Log(L"[p0] ExecuteScript(%s) skipped: no completion handler", label);
-        return E_OUTOFMEMORY;
-    }
-    P0HandlerRef handlerRef;
-    handlerRef.handler = handler;
-
-    P0MarkHandedOver(handler);
-    HRESULT hr = reinterpret_cast<FnExecuteScript>(executeScriptFn)(
-        webView, kP0Js, handler);
-    handler->immediateHr = hr;
-
-    Wh_Log(L"[p0] %s (when=%s) -> %08X", label, when ? when : L"immediate",
-           static_cast<unsigned>(hr));
-    return hr;
-}
-
-// ---------------------------------------------------------------------------
-// Controller -> WebView2 setup
-// ---------------------------------------------------------------------------
-
-static void P0OnControllerReady(void* controller) {
-    if (!controller) {
-        return;
-    }
-
-    // This callback runs on the WebView2 UI thread. The dispatcher window is a
-    // prerequisite for injection: without it replies could not reach this
-    // thread and the unloader could not request the teardown, so nothing is
-    // injected at all.
-    P1NoteUiThread();
-    if (!P1IsRunning()) {
-        Wh_Log(L"[p0] controller completed after shutdown; not injecting");
-        return;
-    }
-    if (!P1EnsureDispatchWindow()) {
-        if (!g_p1DispatchFailureLogged.exchange(true,
-                                               std::memory_order_relaxed)) {
-            Wh_Log(L"[p0] dispatch window unavailable; injection skipped");
-        }
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_webViewMutex);
-        if (g_webView) {
-            Wh_Log(L"[p0] controller=%p: a webview is already set up; ignoring",
-                   controller);
-            return;
-        }
-    }
-
-    void* getWebViewFn = nullptr;
-    if (!P0GetValidatedSlot(controller, kControllerSlotGetCoreWebView2,
-                            &getWebViewFn)) {
-        Wh_Log(L"[p0] controller=%p: get_CoreWebView2 slot invalid", controller);
-        return;
-    }
-
-    void* webView = nullptr;
-    HRESULT hr =
-        reinterpret_cast<FnControllerGetCoreWebView2>(getWebViewFn)(
-            controller, &webView);
-    if (FAILED(hr) || !webView) {
-        Wh_Log(L"[p0] controller=%p: get_CoreWebView2 -> %08X, webview=%p",
-               controller, static_cast<unsigned>(hr), webView);
-        return;
-    }
-
-    Wh_Log(L"[p0] controller=%p CoreWebView2=%p", controller, webView);
-
-    P0ComRef webViewRef;
-    webViewRef.object = webView;
-
-    // 1) Make sure the page may post messages.
-    void* getSettingsFn = nullptr;
-    if (P0GetValidatedSlot(webView, kWebViewSlotGetSettings, &getSettingsFn)) {
-        void* settings = nullptr;
-        hr = reinterpret_cast<FnGetSettings>(getSettingsFn)(webView, &settings);
-        if (SUCCEEDED(hr) && settings) {
-            P0ComRef settingsRef;
-            settingsRef.object = settings;
-
-            BOOL enabled = TRUE;
-            void* getEnabledFn = nullptr;
-            if (P0GetValidatedSlot(settings, kSettingsSlotGetIsWebMessageEnabled,
-                                   &getEnabledFn)) {
-                HRESULT getHr =
-                    reinterpret_cast<FnGetBool>(getEnabledFn)(settings, &enabled);
-                if (FAILED(getHr)) {
-                    enabled = TRUE;
-                    Wh_Log(L"[p0] get_IsWebMessageEnabled -> %08X",
-                           static_cast<unsigned>(getHr));
-                }
-            } else {
-                Wh_Log(L"[p0] get_IsWebMessageEnabled slot invalid");
-            }
-
-            Wh_Log(L"[p0] IsWebMessageEnabled=%d", enabled ? 1 : 0);
-            if (!enabled) {
-                void* putEnabledFn = nullptr;
-                if (P0GetValidatedSlot(settings,
-                                       kSettingsSlotPutIsWebMessageEnabled,
-                                       &putEnabledFn)) {
-                    HRESULT putHr = reinterpret_cast<FnPutBool>(putEnabledFn)(
-                        settings, TRUE);
-                    Wh_Log(L"[p0] put_IsWebMessageEnabled(TRUE) -> %08X",
-                           static_cast<unsigned>(putHr));
-                } else {
-                    Wh_Log(L"[p0] put_IsWebMessageEnabled slot invalid");
-                }
-            }
-        } else {
-            Wh_Log(L"[p0] get_Settings -> %08X, settings=%p",
-                   static_cast<unsigned>(hr), settings);
-        }
-    } else {
-        Wh_Log(L"[p0] get_Settings slot invalid");
-    }
-
-    // 2) Register the script for future documents. The handler keeps its own
-    //    webview reference until the asynchronous completion arrives: the
-    //    completion may run after teardown and must still be able to remove
-    //    the script.
-    void* addScriptFn = nullptr;
-    if (P0GetValidatedSlot(webView, kWebViewSlotAddScript, &addScriptFn)) {
-        P0HandlerRef scriptHandler;
-        scriptHandler.handler = P0CreateScriptHandler(L"AddScript");
-        if (scriptHandler.handler) {
-            auto* script = static_cast<P0ScriptHandler*>(scriptHandler.handler);
-            auto addRef =
-                reinterpret_cast<FnAddRef>(P0GetRawSlot(webView, kSlotAddRef));
-            if (!addRef) {
-                Wh_Log(L"[p0] AddScript skipped: no AddRef slot, so the script "
-                       L"could not be removed at unload");
-            } else {
-                addRef(webView);
-                script->webView = webView;
-                P0CountAddScriptRefHeld();
-                P0MarkHandedOver(scriptHandler.handler);
-                HRESULT addHr = reinterpret_cast<FnAddScript>(addScriptFn)(
-                    webView, kP0Js, scriptHandler.handler);
-                g_addScriptHr.store(static_cast<unsigned long>(addHr));
-                Wh_Log(L"[p0] AddScriptToExecuteOnDocumentCreated -> %08X",
-                       static_cast<unsigned>(addHr));
-            }
-        } else {
-            Wh_Log(L"[p0] out of memory for the AddScript completion handler");
-        }
-    } else {
-        Wh_Log(L"[p0] AddScriptToExecuteOnDocumentCreated slot invalid");
-    }
-
-    // 3) Register the message handler before running any script, so that the
-    //    hello message can be answered.
-    void* addMessageFn = nullptr;
-    if (P0GetValidatedSlot(webView, kWebViewSlotAddWebMessageReceived,
-                           &addMessageFn)) {
-        P0HandlerRef messageHandler;
-        messageHandler.handler = P0CreateMessageHandler();
-        if (messageHandler.handler) {
-            EventRegistrationToken token{};
-            P0MarkHandedOver(messageHandler.handler);
-            HRESULT addHr = reinterpret_cast<FnAddWebMessageReceived>(
-                addMessageFn)(webView, messageHandler.handler, &token);
-            if (SUCCEEDED(addHr) && token.value != 0) {
-                if (P0StoreWebView(webView, token, static_cast<P0MessageHandler*>(
-                                                      messageHandler.handler))) {
-                    // The global state now owns the handler reference.
-                    messageHandler.handler = nullptr;
-                    Wh_Log(L"[p0] add_WebMessageReceived -> %08X token=%lld",
-                           static_cast<unsigned>(addHr),
-                           static_cast<long long>(token.value));
-                } else {
-                    void* removeFn = nullptr;
-                    if (P0GetValidatedSlot(webView,
-                                           kWebViewSlotRemoveWebMessageReceived,
-                                           &removeFn)) {
-                        reinterpret_cast<FnRemoveWebMessageReceived>(removeFn)(
-                            webView, token);
-                    }
-                    Wh_Log(L"[p0] add_WebMessageReceived raced; removed token");
-                }
-            } else {
-                Wh_Log(L"[p0] add_WebMessageReceived -> %08X token=%lld",
-                       static_cast<unsigned>(addHr),
-                       static_cast<long long>(token.value));
-            }
-        } else {
-            Wh_Log(L"[p0] out of memory for message handler");
-        }
-    } else {
-        Wh_Log(L"[p0] add_WebMessageReceived slot invalid");
-    }
-
-    // 4) Navigation events. AddScriptToExecuteOnDocumentCreated completes
-    //    asynchronously, after wry has already started navigating, so the first
-    //    real document can miss the registered script. Logging both events and
-    //    injecting again on NavigationCompleted makes that visible and fixed.
-    bool webViewStored = false;
-    {
-        std::lock_guard<std::mutex> lock(g_webViewMutex);
-        webViewStored = (g_webView == webView);
-    }
-
-    if (!webViewStored) {
-        Wh_Log(L"[p0] navigation events not registered: webview was not stored");
-    } else {
-        void* addNavStartingFn = nullptr;
-        if (P0GetValidatedSlot(webView, kWebViewSlotAddNavigationStarting,
-                               &addNavStartingFn)) {
-            P0HandlerRef navHandler;
-            navHandler.handler = P0CreateNavigationStartingHandler();
-            if (navHandler.handler) {
-                EventRegistrationToken navToken{};
-                P0MarkHandedOver(navHandler.handler);
-                HRESULT addHr = reinterpret_cast<FnAddNavigationEventHandler>(
-                    addNavStartingFn)(webView, navHandler.handler, &navToken);
-                if (SUCCEEDED(addHr) && navToken.value != 0) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_webViewMutex);
-                        g_navigationStartingToken = navToken;
-                        g_navigationStartingHandler =
-                            static_cast<P0NavigationStartingHandler*>(
-                                navHandler.handler);
-                        // The global state now owns the handler reference.
-                        navHandler.handler = nullptr;
-                    }
-                    Wh_Log(L"[p0] add_NavigationStarting -> %08X token=%lld",
-                           static_cast<unsigned>(addHr),
-                           static_cast<long long>(navToken.value));
-                } else {
-                    Wh_Log(L"[p0] add_NavigationStarting -> %08X token=%lld "
-                           L"(not registered)",
-                           static_cast<unsigned>(addHr),
-                           static_cast<long long>(navToken.value));
-                }
-            } else {
-                Wh_Log(L"[p0] out of memory for NavigationStarting handler");
-            }
-        } else {
-            Wh_Log(L"[p0] add_NavigationStarting slot invalid");
-        }
-
-        void* addNavCompletedFn = nullptr;
-        if (P0GetValidatedSlot(webView, kWebViewSlotAddNavigationCompleted,
-                               &addNavCompletedFn)) {
-            P0HandlerRef navHandler;
-            navHandler.handler = P0CreateNavigationCompletedHandler();
-            if (navHandler.handler) {
-                EventRegistrationToken navToken{};
-                P0MarkHandedOver(navHandler.handler);
-                HRESULT addHr = reinterpret_cast<FnAddNavigationEventHandler>(
-                    addNavCompletedFn)(webView, navHandler.handler, &navToken);
-                if (SUCCEEDED(addHr) && navToken.value != 0) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_webViewMutex);
-                        g_navigationCompletedToken = navToken;
-                        g_navigationCompletedHandler =
-                            static_cast<P0NavigationCompletedHandler*>(
-                                navHandler.handler);
-                        navHandler.handler = nullptr;
-                    }
-                    Wh_Log(L"[p0] add_NavigationCompleted -> %08X token=%lld",
-                           static_cast<unsigned>(addHr),
-                           static_cast<long long>(navToken.value));
-                } else {
-                    Wh_Log(L"[p0] add_NavigationCompleted -> %08X token=%lld "
-                           L"(not registered)",
-                           static_cast<unsigned>(addHr),
-                           static_cast<long long>(navToken.value));
-                }
-            } else {
-                Wh_Log(L"[p0] out of memory for NavigationCompleted handler");
-            }
-        } else {
-            Wh_Log(L"[p0] add_NavigationCompleted slot invalid");
-        }
-    }
-
-    // 5) Fallback for the current document, often still about:blank; that is why
-    //    NavigationCompleted injects again. The script is idempotent. Without a
-    //    stored webview there is no message handler, so injecting would only
-    //    create a page that can never talk to the mod.
-    if (!webViewStored) {
-        Wh_Log(L"[p0] ExecuteScript fallback skipped: no message handler");
-        return;
-    }
-    HRESULT execHr = P0ExecuteScript(webView, L"ExecuteScript-fallback", nullptr);
-    Wh_Log(L"ExecuteScript fallback hr=0x%08X", static_cast<unsigned>(execHr));
-}
-
-// ---------------------------------------------------------------------------
-// Callback implementations
-// ---------------------------------------------------------------------------
-
-static HRESULT STDMETHODCALLTYPE P0EnvHandlerInvoke(P0EnvHandler* self,
-                                                    HRESULT hr,
-                                                    void* env) {
-    try {
-        Wh_Log(L"[p0] environment completed: hr=%08X env=%p",
-               static_cast<unsigned>(hr), env);
-
-        // The app's continuation is forwarded either way; only our own work
-        // is gated by the lifecycle state.
-        if (P1IsRunning() && SUCCEEDED(hr) && env) {
-            P0PatchEnvironment(env);
-        } else if (SUCCEEDED(hr) && env) {
-            Wh_Log(L"[p0] environment completed after shutdown; not patching");
-        } else {
-            Wh_Log(L"[p0] no environment to patch; forwarding as-is");
-        }
-
-        return P0ForwardEnvHandler(self ? self->app : nullptr, hr, env);
-    } catch (...) {
-        Wh_Log(L"[p0] exception in environment callback");
-        return S_OK;
-    }
-}
-
-static HRESULT STDMETHODCALLTYPE P0ControllerHandlerInvoke(
-    P0ControllerHandler* self,
-    HRESULT hr,
-    void* controller) {
-    try {
-        Wh_Log(L"[p0] controller completed: hr=%08X controller=%p",
-               static_cast<unsigned>(hr), controller);
-
-        if (P1IsRunning() && SUCCEEDED(hr) && controller) {
-            P0OnControllerReady(controller);
-        }
-
-        return P0ForwardControllerHandler(self ? self->app : nullptr, hr,
-                                           controller);
-    } catch (...) {
-        Wh_Log(L"[p0] exception in controller callback");
-        return S_OK;
-    }
-}
-
-static HRESULT STDMETHODCALLTYPE P0MessageHandlerInvoke(
-    P0MessageHandler* self,
-    void* sender,
-    void* args) {
-    (void)self;
-
-    try {
-        if (!sender || !args) {
-            return S_OK;
-        }
-
-        // WebView2 raises this event on the UI thread. P1HandleMessage owns
-        // the dispatcher/drain/settings work; this callback only decodes the
-        // transport and enforces the lifecycle gate.
-        P1NoteUiThread();
-        if (!P1IsRunning()) {
-            return S_OK;
-        }
-
-        void* tryGetFn = nullptr;
-        if (!P0GetValidatedSlot(args, kArgsSlotTryGetWebMessageAsString,
-                                &tryGetFn)) {
-            Wh_Log(L"[p1] TryGetWebMessageAsString slot invalid");
-            return S_OK;
-        }
-
-        LPWSTR text = nullptr;
-        HRESULT hr =
-            reinterpret_cast<FnTryGetWebMessageAsString>(tryGetFn)(args, &text);
-        if (FAILED(hr) || !text) {
-            if (text) {
-                CoTaskMemFree(text);
-            }
-            // Non-string messages are not part of the protocol; log once.
-            static std::atomic<bool> nonStringLogged{false};
-            if (!nonStringLogged.exchange(true, std::memory_order_relaxed)) {
-                Wh_Log(L"[p1] non-string web message ignored (%08X)",
-                       static_cast<unsigned>(hr));
-            }
-            return S_OK;
-        }
-
-        if (wcsncmp(text, kP1Tag, 5) == 0) {
-            try {
-                std::wstring message(text);
-                P1HandleMessage(sender, message);
-            } catch (...) {
-                Wh_Log(L"[p1] exception while handling a page message");
-            }
-        } else {
-            static std::atomic<bool> unknownPrefixLogged{false};
-            if (!unknownPrefixLogged.exchange(true, std::memory_order_relaxed)) {
-                Wh_Log(L"[p1] message with an unknown prefix ignored: %.200s",
-                       text ? text : L"(null)");
-            }
-        }
-
-        CoTaskMemFree(text);
-    } catch (...) {
-        Wh_Log(L"[p1] exception in message handler");
-    }
-
-    return S_OK;
-}
-
-static HRESULT STDMETHODCALLTYPE P0ScriptHandlerInvoke(
-    P0ScriptHandler* self,
-    HRESULT hr,
-    LPCWSTR text) {
-    const wchar_t* label = self && self->label ? self->label : L"?";
-    try {
-        if (self && wcscmp(label, L"AddScript") == 0) {
-            // Handle the result before any lifecycle check. A completion that
-            // arrives after Stopping was set still carries the script id and
-            // must remove the document-created script; the teardown's own
-            // removal already ran (or will run without an id).
-            if (text && *text) {
-                P0SetScriptId(text);
-                if (!P1IsRunning()) {
-                    // We are on the WebView2 UI thread, the thread the removal
-                    // requires. The reference kept in self->webView is still
-                    // valid here even though P0CleanupWebView has run.
-                    try {
-                        P0RemoveRegisteredScript(self->webView);
-                    } catch (...) {
-                        Wh_Log(L"[p0] exception while removing the AddScript "
-                               L"script");
-                    }
-                }
-            }
-            P0ReleaseScriptWebView(self);
-
-            Wh_Log(L"[p0] AddScript completed: hr=%08X id=%.200s running=%d",
-                   static_cast<unsigned>(g_addScriptHr.load()),
-                   text ? text : L"(null)", P1IsRunning() ? 1 : 0);
-            if (!P1IsRunning()) {
-                return S_OK;
-            }
-
-            // AddScriptToExecuteOnDocumentCreated finishes asynchronously. By
-            // the time this fires, wry has usually started the first real
-            // navigation, so injecting here has a much better chance of hitting
-            // the app document than the controller-path fallback that ran while
-            // it was still about:blank. Done at most once.
-            if (!g_postAddScriptInjectionDone.exchange(
-                    true, std::memory_order_acq_rel)) {
-                void* webView = P0AcquireWebView();
-                if (webView) {
-                    P0ComRef webViewRef;
-                    webViewRef.object = webView;
-                    Wh_Log(L"[p0] AddScript completed late; injecting into the "
-                           L"current document");
-                    P0ExecuteScript(webView, L"ExecuteScript-afterAddScript",
-                                    L"afteraddscript");
-                } else {
-                    Wh_Log(L"[p0] AddScript completed but no webview is stored; "
-                           L"relying on NavigationCompleted");
-                }
-            }
-            return S_OK;
-        }
-
-        if (!P1IsRunning()) {
-            return S_OK;
-        }
-
-        HRESULT immediateHr = self ? self->immediateHr : E_FAIL;
-        if (wcscmp(label, L"ExecuteScript-fallback") == 0) {
-            Wh_Log(L"[p0] ExecuteScript fallback: hr=%08X result=%.200s",
-                   static_cast<unsigned>(immediateHr),
-                   text ? text : L"(null)");
-        } else if (wcscmp(label, L"ExecuteScript-afterAddScript") == 0) {
-            Wh_Log(L"[p0] ExecuteScript afterAddScript: hr=%08X result=%.200s",
-                   static_cast<unsigned>(immediateHr),
-                   text ? text : L"(null)");
-        } else if (wcscmp(label, L"ExecuteScript-navcompleted") == 0) {
-            Wh_Log(L"[p0] ExecuteScript navcompleted: hr=%08X result=%.200s",
-                   static_cast<unsigned>(immediateHr),
-                   text ? text : L"(null)");
-        }
-    } catch (...) {
-    }
-    return S_OK;
-}
-
-// NavigationStarting records the URI for the matching NavigationCompleted log.
-// Fail-soft: a missing args/slot is logged and S_OK is still returned.
-static HRESULT STDMETHODCALLTYPE P0NavigationStartingInvoke(
-    P0NavigationStartingHandler* self,
-    void* sender,
-    void* args) {
-    (void)self;
-    (void)sender;
-
-    if (!P1IsRunning()) {
-        return S_OK;
-    }
-
-    try {
-        if (!args) {
-            Wh_Log(L"[p0] NavigationStarting: no event args");
-            return S_OK;
-        }
-
-        void* getUriFn = nullptr;
-        if (!P0GetValidatedSlot(args, kNavigationStartingArgsSlotGetUri,
-                                &getUriFn)) {
-            Wh_Log(L"[p0] NavigationStarting: get_Uri slot invalid");
-            return S_OK;
-        }
-
-        LPWSTR rawUri = nullptr;
-        HRESULT getHr = reinterpret_cast<FnGetString>(getUriFn)(args, &rawUri);
-        std::wstring uri;
-        if (SUCCEEDED(getHr) && rawUri) {
-            try {
-                uri.assign(rawUri);
-            } catch (...) {
-            }
-        }
-        if (rawUri) {
-            CoTaskMemFree(rawUri);
-        }
-
-        if (FAILED(getHr)) {
-            Wh_Log(L"[p0] NavigationStarting: get_Uri -> %08X",
-                   static_cast<unsigned>(getHr));
-            return S_OK;
-        }
-
-        P0SetLastNavigationUri(uri);
-        Wh_Log(L"[p0] NavigationStarting: uri=%.200s get_Uri=0x%08X",
-               uri.c_str(), static_cast<unsigned>(getHr));
-    } catch (...) {
-        Wh_Log(L"[p0] exception in NavigationStarting handler");
-    }
-
-    return S_OK;
-}
-
-// NavigationCompleted logs IsSuccess/WebErrorStatus/NavigationId and injects the
-// P0 script into the document that now exists: the fix for the first real
-// document missing AddScriptToExecuteOnDocumentCreated.
-static HRESULT STDMETHODCALLTYPE P0NavigationCompletedInvoke(
-    P0NavigationCompletedHandler* self,
-    void* sender,
-    void* args) {
-    (void)self;
-
-    if (!P1IsRunning()) {
-        return S_OK;
-    }
-
-    try {
-        BOOL isSuccess = FALSE;
-        int webErrorStatus = -1;
-        UINT64 navigationId = 0;
-        HRESULT successHr = E_POINTER;
-        HRESULT errorStatusHr = E_POINTER;
-        HRESULT navigationIdHr = E_POINTER;
-
-        if (!args) {
-            Wh_Log(L"[p0] NavigationCompleted: no event args");
-        } else {
-            void* fn = nullptr;
-            if (P0GetValidatedSlot(
-                    args, kNavigationCompletedArgsSlotGetIsSuccess, &fn)) {
-                successHr = reinterpret_cast<FnGetBool>(fn)(args, &isSuccess);
-            } else {
-                Wh_Log(L"[p0] NavigationCompleted: get_IsSuccess slot invalid");
-            }
-
-            fn = nullptr;
-            if (P0GetValidatedSlot(
-                    args, kNavigationCompletedArgsSlotGetWebErrorStatus, &fn)) {
-                errorStatusHr = reinterpret_cast<FnGetInt32>(fn)(
-                    args, &webErrorStatus);
-            } else {
-                Wh_Log(
-                    L"[p0] NavigationCompleted: get_WebErrorStatus slot invalid");
-            }
-
-            fn = nullptr;
-            if (P0GetValidatedSlot(
-                    args, kNavigationCompletedArgsSlotGetNavigationId, &fn)) {
-                navigationIdHr =
-                    reinterpret_cast<FnGetUInt64>(fn)(args, &navigationId);
-            }
-
-            if (FAILED(successHr)) {
-                Wh_Log(L"[p0] NavigationCompleted: get_IsSuccess -> %08X",
-                       static_cast<unsigned>(successHr));
-            }
-            if (FAILED(errorStatusHr)) {
-                Wh_Log(L"[p0] NavigationCompleted: get_WebErrorStatus -> %08X",
-                       static_cast<unsigned>(errorStatusHr));
-            }
-            if (FAILED(navigationIdHr)) {
-                Wh_Log(L"[p0] NavigationCompleted: get_NavigationId -> %08X",
-                       static_cast<unsigned>(navigationIdHr));
-            }
-        }
-
-        std::wstring uri = P0GetLastNavigationUri();
-        Wh_Log(L"[p0] NavigationCompleted: uri=%.200s success=%d "
-               L"webErrorStatus=%d navigationId=%llu",
-               uri.c_str(), isSuccess ? 1 : 0, webErrorStatus,
-               static_cast<unsigned long long>(navigationId));
-
-        // sender is the ICoreWebView2 that raised the event; use it directly.
-        // Only fall back to the stored webview (with its own reference) when it
-        // is missing.
-        void* target = sender;
-        P0ComRef acquired;
-        if (!target) {
-            target = P0AcquireWebView();
-            acquired.object = target;
-        }
-        if (!target) {
-            Wh_Log(L"[p0] NavigationCompleted: sender is null and no webview is "
-                   L"stored");
-            return S_OK;
-        }
-
-        Wh_Log(L"[p0] NavigationCompleted: late injection into the completed "
-               L"document");
-        P0ExecuteScript(target, L"ExecuteScript-navcompleted", L"navcompleted");
-    } catch (...) {
-        Wh_Log(L"[p0] exception in NavigationCompleted handler");
-    }
-
-    return S_OK;
-}
-
-// ---------------------------------------------------------------------------
-// Environment method thunks
-// ---------------------------------------------------------------------------
-
-static HRESULT STDMETHODCALLTYPE P0EnvCreateControllerThunk(void* self,
-                                                            HWND parent,
-                                                            void* handler) {
-    try {
-        Wh_Log(L"[p0] env->CreateCoreWebView2Controller(parent=%p handler=%p)",
-               reinterpret_cast<void*>(parent), handler);
-
-        auto original = reinterpret_cast<FnEnvCreateController>(
-            g_origEnvCreateController.load(std::memory_order_acquire));
-        if (!original) {
-            Wh_Log(L"[p0] original CreateCoreWebView2Controller missing");
-            return E_FAIL;
-        }
-
-        if (!handler || !P1IsRunning()) {
-            return original(self, parent, handler);
-        }
-
-        P0HandlerRef wrapped;
-        wrapped.handler = P0CreateControllerHandler(handler);
-        if (!wrapped.handler) {
-            Wh_Log(L"[p0] out of memory for controller handler; passing through");
-            return original(self, parent, handler);
-        }
-
-        P0MarkHandedOver(wrapped.handler);
-        HRESULT hr = original(self, parent, wrapped.handler);
-        Wh_Log(L"[p0] CreateCoreWebView2Controller -> %08X",
-               static_cast<unsigned>(hr));
-        return hr;
-    } catch (...) {
-        Wh_Log(L"[p0] exception in CreateCoreWebView2Controller thunk");
-        return E_FAIL;
-    }
-}
-
-static HRESULT STDMETHODCALLTYPE P0EnvCreateControllerWithOptionsThunk(
-    void* self,
-    HWND parent,
-    void* options,
-    void* handler) {
-    try {
-        Wh_Log(L"[p0] env->CreateCoreWebView2ControllerWithOptions(parent=%p "
-               L"options=%p handler=%p)",
-               reinterpret_cast<void*>(parent), options, handler);
-
-        auto original = reinterpret_cast<FnEnvCreateControllerWithOptions>(
-            g_origEnvCreateControllerWithOptions.load(std::memory_order_acquire));
-        if (!original) {
-            Wh_Log(L"[p0] original CreateCoreWebView2ControllerWithOptions "
-                   L"missing");
-            return E_FAIL;
-        }
-
-        if (!handler || !P1IsRunning()) {
-            return original(self, parent, options, handler);
-        }
-
-        P0HandlerRef wrapped;
-        wrapped.handler = P0CreateControllerHandler(handler);
-        if (!wrapped.handler) {
-            Wh_Log(L"[p0] out of memory for controller handler; passing through");
-            return original(self, parent, options, handler);
-        }
-
-        P0MarkHandedOver(wrapped.handler);
-        HRESULT hr = original(self, parent, options, wrapped.handler);
-        Wh_Log(L"[p0] CreateCoreWebView2ControllerWithOptions -> %08X",
-               static_cast<unsigned>(hr));
-        return hr;
-    } catch (...) {
-        Wh_Log(L"[p0] exception in CreateCoreWebView2ControllerWithOptions "
-               L"thunk");
-        return E_FAIL;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GetProcAddress hook + environment creation shim
-// ---------------------------------------------------------------------------
-
-static FnGetProcAddress g_originalGetProcAddress = nullptr;
-static std::atomic<FnCreateEnv> g_realCreateEnv{nullptr};
-static std::atomic<bool> g_createExportLogged{false};
-static std::atomic<bool> g_sharedExportLogged{false};
-
-static HRESULT STDMETHODCALLTYPE P0CreateEnvShim(BOOL fromClientDll,
-                                                 int runtimeType,
-                                                 PCWSTR userDataFolder,
-                                                 IUnknown* environmentOptions,
-                                                 void* handler);
-
-static FARPROC WINAPI P0GetProcAddressHook(HMODULE module, LPCSTR procName) {
-    // Once Stopping was set there is no wrapper work left to do, so the
-    // original export is returned untouched.
-    if (!g_originalGetProcAddress) {
-        return nullptr;
-    }
-    if (!P1IsRunning()) {
-        return g_originalGetProcAddress(module, procName);
-    }
-
-    // The export name is only inspected when it is a real string pointer; a
-    // null or ordinal pointer falls through to the untouched original.
-    if (module && procName && HIWORD(reinterpret_cast<ULONG_PTR>(procName))) {
-        // Check the two export names before touching the module list:
-        // GetModuleHandleW takes the loader lock, and this hook runs for
-        // every GetProcAddress call in the process.
-        bool isCreate =
-            strcmp(procName,
-                   "CreateWebViewEnvironmentWithOptionsInternal") == 0;
-        bool isCreateShared =
-            strcmp(procName,
-                   "CreateSharedWebViewEnvironmentInternal") == 0;
-
-        if ((isCreate || isCreateShared) &&
-            module == P0GetEmbeddedBrowserModule()) {
-            if (isCreate) {
-                // Resolve the real export once, through the unhooked
-                // trampoline. Returning the shim is cheap and does not
-                // recurse into this hook.
-                auto real = reinterpret_cast<FnCreateEnv>(
-                    g_originalGetProcAddress(module, procName));
-                if (real) {
-                    g_realCreateEnv.store(real, std::memory_order_release);
-
-                    // The dispatch window is a prerequisite for every
-                    // wrapper this mod hands to WebView2. Create it here,
-                    // on the environment-creation (UI) thread, before the
-                    // shim can wrap anything. If it cannot be created,
-                    // return the real export unchanged: no wrapper, no
-                    // script, no message handler, nothing owned by the mod.
-                    P1NoteUiThread();
-                    if (!P1EnsureDispatchWindow()) {
-                        if (!g_p1DispatchFailureLogged.exchange(
-                                true, std::memory_order_relaxed)) {
-                            Wh_Log(L"[p0] GetProcAddress("
-                                   L"EmbeddedBrowserWebView.dll, "
-                                   L"CreateWebViewEnvironmentWithOptions"
-                                   L"Internal) -> real export (dispatch "
-                                   L"window unavailable)");
-                        }
-                        return reinterpret_cast<FARPROC>(real);
-                    }
-
-                    if (!g_createExportLogged.exchange(
-                            true, std::memory_order_relaxed)) {
-                        Wh_Log(L"GetProcAddress(EmbeddedBrowserWebView.dll, "
-                               L"CreateWebViewEnvironmentWithOptionsInternal) "
-                               L"-> shim original=%p",
-                               reinterpret_cast<void*>(real));
-                    }
-                    return reinterpret_cast<FARPROC>(&P0CreateEnvShim);
-                }
-                if (!g_createExportLogged.exchange(
-                        true, std::memory_order_relaxed)) {
-                    Wh_Log(L"GetProcAddress(EmbeddedBrowserWebView.dll, "
-                           L"CreateWebViewEnvironmentWithOptionsInternal) "
-                           L"-> unresolved");
-                }
-            } else {
-                // This export's exact signature could not be verified
-                // locally. It is not used by wry's normal environment path,
-                // so pass it through untouched instead of risking a
-                // mismatched call. Logged once for diagnostics.
-                FARPROC original =
-                    g_originalGetProcAddress(module, procName);
-                if (!g_sharedExportLogged.exchange(
-                        true, std::memory_order_relaxed)) {
-                    Wh_Log(L"[p0] GetProcAddress(EmbeddedBrowserWebView.dll, "
-                           L"CreateSharedWebViewEnvironmentInternal) -> "
-                           L"passthrough original=%p",
-                           reinterpret_cast<void*>(original));
-                }
-            }
-        }
-    }
-
-    return g_originalGetProcAddress(module, procName);
-}
-
-static HRESULT STDMETHODCALLTYPE P0CreateEnvShim(
-    BOOL fromClientDll,
-    int runtimeType,
-    PCWSTR userDataFolder,
-    IUnknown* environmentOptions,
-    void* handler) {
-    try {
-        Wh_Log(L"[p0] CreateWebViewEnvironmentWithOptionsInternal: "
-               L"fromClientDll=%d runtimeType=%d userDataFolder=%.200s handler=%p",
-               static_cast<int>(fromClientDll), runtimeType,
-               userDataFolder ? userDataFolder : L"(null)", handler);
-
-        FnCreateEnv real = g_realCreateEnv.load(std::memory_order_acquire);
-        if (!real) {
-            Wh_Log(L"[p0] real CreateWebViewEnvironmentWithOptionsInternal "
-                   L"not resolved");
-            return E_FAIL;
-        }
-
-        if (!handler || !P1IsRunning()) {
-            HRESULT passthroughHr = real(fromClientDll, runtimeType,
-                                         userDataFolder, environmentOptions,
-                                         handler);
-            Wh_Log(L"original createEnv returned hr=0x%08X",
-                   static_cast<unsigned>(passthroughHr));
-            return passthroughHr;
-        }
-
-        // The hook created the dispatch window before returning this shim; if
-        // it is gone now, pass the original handler through unwrapped rather
-        // than handing WebView2 something the mod could not tear down.
-        P1NoteUiThread();
-        if (!P1EnsureDispatchWindow()) {
-            if (!g_p1DispatchFailureLogged.exchange(true,
-                                                    std::memory_order_relaxed)) {
-                Wh_Log(L"[p0] dispatch window unavailable; environment handler "
-                       L"passed through unwrapped");
-            }
-            return real(fromClientDll, runtimeType, userDataFolder,
-                        environmentOptions, handler);
-        }
-
-        P0HandlerRef wrapped;
-        wrapped.handler = P0CreateEnvHandler(handler);
-        if (!wrapped.handler) {
-            Wh_Log(L"[p0] out of memory for environment handler; passing through");
-            return real(fromClientDll, runtimeType, userDataFolder,
-                        environmentOptions, handler);
-        }
-
-        P0MarkHandedOver(wrapped.handler);
-        HRESULT hr = real(fromClientDll, runtimeType, userDataFolder,
-                          environmentOptions, wrapped.handler);
-        Wh_Log(L"[p0] environment creation call -> %08X",
-               static_cast<unsigned>(hr));
-        return hr;
-    } catch (...) {
-        Wh_Log(L"[p0] exception in environment creation shim");
-        return E_FAIL;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mod entry points
 // ---------------------------------------------------------------------------
 
 BOOL Wh_ModInit() {
-    // Created before the GetProcAddress hook can admit a wrapper: the engine
-    // thread uses it to learn when the UI thread released every wrapper. If it
-    // cannot be created, the mod does not load.
-    g_p1TeardownEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_p1TeardownEvent) {
-        Wh_Log(L"[p1] CreateEventW failed (%lu); not loading", GetLastError());
-        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        return FALSE;
-    }
-
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
 
@@ -9535,7 +7091,6 @@ BOOL Wh_ModInit() {
 
     Wh_Log(L"mod init: pid=%lu exe=%.200s",
            static_cast<unsigned long>(GetCurrentProcessId()), exePath);
-    Wh_Log(L"[p0] Wh_ModInit (P0 injection proof + P1 bridge)");
 
     P1CacheLoad();
 
@@ -9559,59 +7114,15 @@ BOOL Wh_ModInit() {
         Wh_Log(L"[p1] exception while reading settings at init");
     }
 
-    // Running is set before the transport starts: an environment creation
-    // that races Wh_ModInit must see the mod as live, and the extension
-    // dispatch thread needs the lifecycle for its dispatch window.
+    // Running is set before the dispatch thread and extension registration
+    // start so the dispatch window and early page messages see the mod as live.
     g_p1Lifecycle.store(P1Lifecycle::Running, std::memory_order_release);
 
-    // Prefer Windhawk's own UI extension channel when windhawk-ui.exe exports
-    // it (2.0.0-beta.1 and newer): it reaches the current document even when
-    // the WebView2 environment already existed before this mod loaded.
-    P1ExtensionInit extensionInit = P1TryInitUiExtension();
-    if (extensionInit == P1ExtensionInit::Started) {
-        return TRUE;
-    }
-    if (extensionInit == P1ExtensionInit::Failed) {
+    if (!P1InitUiExtension()) {
         g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        CloseHandle(g_p1TeardownEvent);
-        g_p1TeardownEvent = nullptr;
         return FALSE;
     }
 
-    // Older Windhawk builds: fall back to the WebView2 environment hook. It
-    // only sees environments created from here on; when the UI already had
-    // one, the next UI process start catches its environment.
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    if (!kernel32) {
-        Wh_Log(L"[p0] kernel32.dll not found; aborting");
-        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        CloseHandle(g_p1TeardownEvent);
-        g_p1TeardownEvent = nullptr;
-        return FALSE;
-    }
-
-    FARPROC getProcAddress = GetProcAddress(kernel32, "GetProcAddress");
-    if (!getProcAddress) {
-        Wh_Log(L"[p0] GetProcAddress not found; aborting");
-        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        CloseHandle(g_p1TeardownEvent);
-        g_p1TeardownEvent = nullptr;
-        return FALSE;
-    }
-
-    if (!Wh_SetFunctionHook(reinterpret_cast<void*>(getProcAddress),
-                            reinterpret_cast<void*>(&P0GetProcAddressHook),
-                            reinterpret_cast<void**>(
-                                &g_originalGetProcAddress))) {
-        Wh_Log(L"[p0] failed to hook GetProcAddress; aborting");
-        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        CloseHandle(g_p1TeardownEvent);
-        g_p1TeardownEvent = nullptr;
-        return FALSE;
-    }
-
-    Wh_Log(L"[p0] GetProcAddress hooked; waiting for WebView2 environment "
-           L"creation");
     return TRUE;
 }
 
@@ -9644,13 +7155,6 @@ void Wh_ModBeforeUninit() {
     if (previous != P1Lifecycle::Running) {
         if (previous == P1Lifecycle::Stopped) {
             Wh_Log(L"[p0] already stopped; nothing to do");
-            // Defensive: every init failure path after CreateEventW closes the
-            // event itself, so this normally finds null.
-            HANDLE teardownEvent = g_p1TeardownEvent;
-            g_p1TeardownEvent = nullptr;
-            if (teardownEvent) {
-                CloseHandle(teardownEvent);
-            }
             g_p1Lifecycle.store(P1Lifecycle::Stopped,
                                 std::memory_order_release);
             return;
@@ -9689,32 +7193,29 @@ void Wh_ModBeforeUninit() {
         P1BlockUnload(L"the mod's threads could not be stopped");
     }
 
-    if (P1UsingUiExtension()) {
-        unsigned long long extensionId =
-            g_p1UiExtensionId.exchange(0, std::memory_order_acq_rel);
-        if (extensionId && g_p1WhUiExtensionUnregister) {
-            // Closing the port raises `close` in the page, which restores the
-            // translated DOM. WhUiExtensionUnregister waits until any running
-            // handler returns, and nothing the page posts can arrive afterwards.
-            Wh_Log(L"[p0] unregistering the UI extension channel (id=%llu)",
-                   extensionId);
-            g_p1WhUiExtensionUnregister(extensionId);
-        }
+    unsigned long long extensionId =
+        g_p1UiExtensionId.exchange(0, std::memory_order_acq_rel);
+    if (extensionId && g_p1WhUiExtensionUnregister) {
+        // Closing the port raises `close` in the page, which restores the
+        // translated DOM. WhUiExtensionUnregister waits until any running
+        // handler returns, and nothing the page posts can arrive afterwards.
+        Wh_Log(L"[p0] unregistering the UI extension channel (id=%llu)",
+               extensionId);
+        g_p1WhUiExtensionUnregister(extensionId);
     }
 
-    // Ask the UI thread for the teardown, wait for every wrapper and held
-    // AddScript reference to be released, then destroy the dispatch window.
+    // Drain remaining replies/messages and destroy the dispatch window.
     try {
-        P1TeardownUiThread();
+        P1TeardownDispatchThread();
     } catch (...) {
-        Wh_Log(L"[p0] exception in the UI-thread teardown");
-        P1BlockUnload(L"the UI-thread teardown threw");
+        Wh_Log(L"[p0] exception in the dispatch-thread teardown");
+        P1BlockUnload(L"the dispatch-thread teardown threw");
     }
 
     if (g_p1ExtensionThread) {
-        // P1TeardownUiThread destroyed the dispatch window; the pump thread
-        // quits on the WM_QUIT its WndProc posted. Join with INFINITE so the
-        // image is never unloaded while the pump thread can still execute it.
+        // P1TeardownDispatchThread destroyed the dispatch window; the pump
+        // thread quits on the WM_QUIT its WndProc posted. Join with INFINITE
+        // so the image is never unloaded while the pump thread can still run.
         DWORD join = WaitForSingleObject(g_p1ExtensionThread, INFINITE);
         if (join != WAIT_OBJECT_0) {
             Wh_Log(L"[p0] WaitForSingleObject(extension thread) failed (%lu, "
@@ -9733,10 +7234,5 @@ void Wh_ModBeforeUninit() {
     }
 
     g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-    HANDLE teardownEvent = g_p1TeardownEvent;
-    g_p1TeardownEvent = nullptr;
-    if (teardownEvent) {
-        CloseHandle(teardownEvent);
-    }
     Wh_Log(L"[p0] cleanup done");
 }

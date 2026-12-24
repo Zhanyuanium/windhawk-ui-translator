@@ -1317,18 +1317,16 @@ export function mount(JSDOM, options) {
     }
   });
 
-  const useExtensionChannel = !!(options && options.extensionChannel);
+  const useExtensionChannel = !(options && options.webviewOnly);
 
   window.chrome = {
-    webview: useExtensionChannel
-      ? {
-          addEventListener() {},
-          removeEventListener() {},
-          postMessage(msg) {
-            webviewPosts.push(msg);
-          }
-        }
-      : makePort()
+    webview: {
+      addEventListener() {},
+      removeEventListener() {},
+      postMessage(msg) {
+        webviewPosts.push(msg);
+      }
+    }
   };
 
   const runEngine = () => {

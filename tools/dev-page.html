@@ -46,9 +46,9 @@
 <div class="panel">
   <h1>Windhawk UI translator - page engine dev harness</h1>
   <p class="hint">
-    The stub below fakes <code>window.chrome.webview</code> and answers the
-    <code>settings?</code> and <code>http</code> messages with canned
-    Microsoft-style Edge responses. The engine is loaded from
+    The stub below fakes Windhawk's <code>windhawkExtension</code> port and
+    answers the <code>settings?</code> and <code>http</code> messages with
+    canned Microsoft-style Edge responses. The engine is loaded from
     <code>../src/js/engine.js</code>. Hover a translated block to see the
     original, move away to restore the translation. On touch, tap a block to
     toggle it; two-finger double tap anywhere toggles translation globally.
@@ -264,14 +264,18 @@
     send('whtr1' + SEP + 'settings' + SEP + JSON.stringify(settings));
   }
 
-  window.chrome = window.chrome || {};
-  window.chrome.webview = {
+  const closeListeners = [];
+
+  window.windhawkExtension = {
     addEventListener(type, fn) {
       if (type === 'message' && typeof fn === 'function') listeners.push(fn);
+      else if (type === 'close' && typeof fn === 'function') closeListeners.push(fn);
     },
     removeEventListener(type, fn) {
-      const at = listeners.indexOf(fn);
-      if (type === 'message' && at !== -1) listeners.splice(at, 1);
+      const list = type === 'message' ? listeners : type === 'close' ? closeListeners : null;
+      if (!list) return;
+      const at = list.indexOf(fn);
+      if (at !== -1) list.splice(at, 1);
     },
     postMessage(message) {
       const text = String(message);
@@ -332,8 +336,8 @@
     },
     teardown: function () {
       tornDown = true;
-      send('whtr1' + SEP + 'teardown');
-      log('mod -> page: teardown');
+      for (const fn of closeListeners.slice()) fn(new Event('close'));
+      log('mod -> page: port close');
     }
   };
 })();
