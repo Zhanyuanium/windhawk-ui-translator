@@ -1,14 +1,12 @@
 # Mod ↔ page protocol (v2)
 
-Transport: on Windhawk 2.0.0-beta.1 and newer, Windhawk's UI extension channel
-(`WhUiExtensionRegister` / `WhUiExtensionPostMessage` / `WhUiExtensionUnregister`
-on the C++ side and the wrapper-scoped `windhawkExtension` port on the page
-side); on older Windhawk builds, WebView2 web messages
-(`window.chrome.webview.postMessage`, `TryGetWebMessageAsString`,
-`PostWebMessageAsString`). Both transports carry **strings**. No JSON on the C++
-side; every message is one string with fields separated by `U+001F` (`\x1f`).
-The **last field may contain `\x1f`** (HTTP bodies, settings JSON, translations),
-so parsers must split with a field limit, never greedily.
+Transport: Windhawk 2.0's UI extension channel (`WhUiExtensionRegister` /
+`WhUiExtensionPostMessage` / `WhUiExtensionUnregister` exported by
+`windhawk-ui.exe`, paired with the wrapper-scoped `windhawkExtension`
+`EventTarget` port in the page). Both sides exchange **strings**. No JSON on
+the C++ side; every message is one string with fields separated by `U+001F`
+(`\x1f`). The **last field may contain `\x1f`** (HTTP bodies, settings JSON,
+translations), so parsers must split with a field limit, never greedily.
 
 First field is always the protocol tag `whtr1`, second the message kind.
 
@@ -107,25 +105,18 @@ store and refreshed on every push; the page uses it only when `targetLang` is
 
 The API key is never part of this payload.
 
-### `teardown` — the mod is being unloaded
+### Port `close` / `teardown` — the mod is being unloaded
 
-```
-whtr1 \x1f teardown
-```
-
-Sent once, on the UI thread, before the mod removes its WebView2 handlers. On
-Windhawk's UI extension channel, `WhUiExtensionUnregister` closes the port and
-raises its `close` event instead, which invokes the same teardown path. Either
-way, the page must run its disable path (restore all original text, disconnect
-observers, stop timers) and must not reply: nothing of the mod may be called
-afterwards.
+On unload, `WhUiExtensionUnregister` closes the `windhawkExtension` port and
+raises its `close` event in the page (the page also accepts a `whtr1 \x1f
+teardown` message for completeness). The page must run its disable path
+(restore all original text, disconnect observers, stop timers, remove its
+handle) and must not send anything more to the mod afterwards.
 
 ## Rules
 
-* Unknown kinds, malformed messages and oversized payloads are logged once and
-  never throw across the COM boundary.
-* Every reply is sent on the dispatch thread (the WebView2 UI thread in hook
-  mode, or the mod's dedicated dispatch thread in UI extension mode).
+* Unknown kinds, malformed messages and oversized payloads are logged once.
+* Every reply is sent from the mod's dedicated dispatch thread.
 * `settings?` may be repeated at any time; replies are idempotent.
 * One page instance may have several requests in flight; `requestId`
   correlates them.

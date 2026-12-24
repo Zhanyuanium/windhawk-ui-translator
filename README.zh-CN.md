@@ -62,10 +62,9 @@ cmdkey /generic:windhawk-ui-translator /user:translator /pass:<你的密钥>
 
 ## 安装
 
-需要 Windhawk 2.0（Tauri 界面）。在 Windhawk 2.0.0-beta.1 及更新版本中，模组使用
-Windhawk 官方的 UI 扩展通道，界面已运行时启用、热重载或页面刷新后都能直接生效。
-在更早的 Windhawk 2.0 版本中会回退到挂钩 WebView2 环境创建：请在界面关闭时启用
-模组，或启用后重启界面进程（`windhawk-ui.exe`，只重启托盘图标不算）。
+需要 Windhawk 2.0.0-beta.1 及更新版本（带官方 UI 扩展通道的 Tauri 界面）。模组直接
+通过 Windhawk 的 UI 扩展通道注入和通信，界面已运行时启用、热重载或页面刷新后都能
+立即生效，无需重启 `windhawk-ui.exe`。
 
 ```powershell
 # 从仓库源码编译安装
