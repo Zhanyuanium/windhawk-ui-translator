@@ -1140,6 +1140,8 @@ export function mount(JSDOM, options) {
   if (options && options.lang !== undefined) doc.documentElement.lang = String(options.lang);
 
   const listeners = [];
+  const closeListeners = [];
+  const webviewPosts = [];
   const requests = [];
   const httpRequests = [];
   const logs = [];
@@ -1158,7 +1160,10 @@ export function mount(JSDOM, options) {
     else for (const key of Object.keys(seedCache)) cache.set(key, seedCache[key]);
   }
   const emit = (data) => {
-    for (const fn of listeners) fn({ data: data });
+    for (const fn of listeners.slice()) fn({ data: data });
+  };
+  const emitClose = () => {
+    for (const fn of closeListeners.slice()) fn(new window.Event('close'));
   };
 
   // The text segments a request carries, whether it is an Edge array or an
@@ -1214,101 +1219,129 @@ export function mount(JSDOM, options) {
     return { status: 200, error: 0, body: '[]' };
   };
 
-  window.chrome = {
-    webview: {
-      addEventListener(type, fn) {
-        if (type === 'message') listeners.push(fn);
-      },
-      removeEventListener(type, fn) {
-        if (type !== 'message') return;
-        const at = listeners.indexOf(fn);
-        if (at !== -1) listeners.splice(at, 1);
-      },
-      postMessage(msg) {
-        if (tornDown) {
-          postTeardown.push(msg);
-          return;
-        }
-        if (msg === TAG + SEP + 'settings?') {
-          setTimeout(() => {
-            if (tornDown) return;
-            emit(TAG + SEP + 'settings' + SEP + JSON.stringify(settings));
-          }, 5);
-          return;
-        }
-        if (msg.indexOf(TAG + SEP + 'cache-get' + SEP) === 0) {
-          // Protocol v2: tag, kind, request id, key. The reply echoes the id so
-          // a late answer cannot resolve a newer lookup for the same key.
-          const fields = splitFields(msg, 4);
-          const id = fields[2];
-          const key = fields[3];
-          cacheLookups.push(key);
-          cacheRequests.push({ id: id, key: key, raw: msg });
-          // `dropCache` simulates a mod that never answers the lookup; the test
-          // may then emit a reply (or a stale one) itself.
-          if (options && options.dropCache) return;
-          // Answer through the channel, as the mod does: the lookup is async.
-          setTimeout(() => {
-            if (tornDown) return;
-            if (cache.has(key)) emit(TAG + SEP + 'cache-hit' + SEP + id + SEP + key + SEP + cache.get(key));
-            else emit(TAG + SEP + 'cache-miss' + SEP + id + SEP + key);
-          }, 2);
-          return;
-        }
-        if (msg.indexOf(TAG + SEP + 'cache-put' + SEP) === 0) {
-          // No reply: the mod stores it and the page moves on.
-          const rest = msg.slice((TAG + SEP + 'cache-put' + SEP).length);
-          const at = rest.indexOf(SEP);
-          const key = at === -1 ? rest : rest.slice(0, at);
-          const text = at === -1 ? '' : rest.slice(at + 1);
-          cache.set(key, text);
-          return;
-        }
-        if (msg.indexOf(TAG + SEP + 'http' + SEP) !== 0) {
-          if (msg.indexOf(TAG + SEP + 'log' + SEP) === 0) {
-            const line = msg.slice((TAG + SEP + 'log' + SEP).length);
-            logs.push(line);
-            if (line.indexOf('whtr:') === 0) problems.push(line);
-          }
-          return;
-        }
-        // Protocol v2: exactly six fields, no headers; the body is the last one
-        // and may itself contain separators.
-        const fields = splitFields(msg, 6);
-        const id = fields[2];
-        const body = fields[5] == null ? '' : fields[5];
-        const record = {
-          id: id,
-          method: fields[3],
-          url: fields[4],
-          body: body,
-          fields: fields,
-          fieldCount: msg.split(SEP).length
-        };
-        httpRequests.push(record);
-        requests.push(bodyTexts(body));
-        setTimeout(() => {
-          if (tornDown) return;
-          let reply = null;
-          try {
-            reply = respond ? respond(record) : null;
-          } catch (_) {
-            reply = null;
-          }
-          if (!reply) reply = defaultReply(record);
-          if (reply.drop) return;
-          emit(
-            TAG + SEP + 'http' + SEP + id + SEP +
-            String(reply.status == null ? 0 : reply.status) + SEP +
-            String(reply.error == null ? 0 : reply.error) + SEP +
-            String(reply.body == null ? '' : reply.body)
-          );
-        }, 2);
+  const handlePostMessage = (msg) => {
+    if (tornDown) {
+      postTeardown.push(msg);
+      return;
+    }
+    if (msg === TAG + SEP + 'settings?') {
+      setTimeout(() => {
+        if (tornDown) return;
+        emit(TAG + SEP + 'settings' + SEP + JSON.stringify(settings));
+      }, 5);
+      return;
+    }
+    if (msg.indexOf(TAG + SEP + 'cache-get' + SEP) === 0) {
+      // Protocol v2: tag, kind, request id, key. The reply echoes the id so
+      // a late answer cannot resolve a newer lookup for the same key.
+      const fields = splitFields(msg, 4);
+      const id = fields[2];
+      const key = fields[3];
+      cacheLookups.push(key);
+      cacheRequests.push({ id: id, key: key, raw: msg });
+      // `dropCache` simulates a mod that never answers the lookup; the test
+      // may then emit a reply (or a stale one) itself.
+      if (options && options.dropCache) return;
+      // Answer through the channel, as the mod does: the lookup is async.
+      setTimeout(() => {
+        if (tornDown) return;
+        if (cache.has(key)) emit(TAG + SEP + 'cache-hit' + SEP + id + SEP + key + SEP + cache.get(key));
+        else emit(TAG + SEP + 'cache-miss' + SEP + id + SEP + key);
+      }, 2);
+      return;
+    }
+    if (msg.indexOf(TAG + SEP + 'cache-put' + SEP) === 0) {
+      // No reply: the mod stores it and the page moves on.
+      const rest = msg.slice((TAG + SEP + 'cache-put' + SEP).length);
+      const at = rest.indexOf(SEP);
+      const key = at === -1 ? rest : rest.slice(0, at);
+      const text = at === -1 ? '' : rest.slice(at + 1);
+      cache.set(key, text);
+      return;
+    }
+    if (msg.indexOf(TAG + SEP + 'http' + SEP) !== 0) {
+      if (msg.indexOf(TAG + SEP + 'log' + SEP) === 0) {
+        const line = msg.slice((TAG + SEP + 'log' + SEP).length);
+        logs.push(line);
+        if (line.indexOf('whtr:') === 0) problems.push(line);
       }
+      return;
+    }
+    // Protocol v2: exactly six fields, no headers; the body is the last one
+    // and may itself contain separators.
+    const fields = splitFields(msg, 6);
+    const id = fields[2];
+    const body = fields[5] == null ? '' : fields[5];
+    const record = {
+      id: id,
+      method: fields[3],
+      url: fields[4],
+      body: body,
+      fields: fields,
+      fieldCount: msg.split(SEP).length
+    };
+    httpRequests.push(record);
+    requests.push(bodyTexts(body));
+    setTimeout(() => {
+      if (tornDown) return;
+      let reply = null;
+      try {
+        reply = respond ? respond(record) : null;
+      } catch (_) {
+        reply = null;
+      }
+      if (!reply) reply = defaultReply(record);
+      if (reply.drop) return;
+      emit(
+        TAG + SEP + 'http' + SEP + id + SEP +
+        String(reply.status == null ? 0 : reply.status) + SEP +
+        String(reply.error == null ? 0 : reply.error) + SEP +
+        String(reply.body == null ? '' : reply.body)
+      );
+    }, 2);
+  };
+
+  const makePort = () => ({
+    addEventListener(type, fn) {
+      if (type === 'message') listeners.push(fn);
+      else if (type === 'close') closeListeners.push(fn);
+    },
+    removeEventListener(type, fn) {
+      const target = type === 'message' ? listeners : type === 'close' ? closeListeners : null;
+      if (!target) return;
+      const at = target.indexOf(fn);
+      if (at !== -1) target.splice(at, 1);
+    },
+    postMessage(msg) {
+      handlePostMessage(msg);
+    }
+  });
+
+  const useExtensionChannel = !!(options && options.extensionChannel);
+
+  window.chrome = {
+    webview: useExtensionChannel
+      ? {
+          addEventListener() {},
+          removeEventListener() {},
+          postMessage(msg) {
+            webviewPosts.push(msg);
+          }
+        }
+      : makePort()
+  };
+
+  const runEngine = () => {
+    if (useExtensionChannel) {
+      const port = makePort();
+      const wrapped = new window.Function('windhawkExtension', engineSource());
+      wrapped.call(window, port);
+    } else {
+      window.eval(engineSource());
     }
   };
 
-  window.eval(engineSource());
+  runEngine();
 
   const env = {
     dom: dom,
@@ -1326,6 +1359,11 @@ export function mount(JSDOM, options) {
     cacheRequests: cacheRequests,
     // Anything the engine sent after `teardown`; must stay empty.
     postTeardown: postTeardown,
+    // Anything posted to window.chrome.webview while extensionChannel is active.
+    webviewPosts: webviewPosts,
+    listenerCounts() {
+      return { message: listeners.length, close: closeListeners.length };
+    },
     api() {
       return window.__WHTR__;
     },
@@ -1350,12 +1388,17 @@ export function mount(JSDOM, options) {
      */
     reinject() {
       tornDown = false;
-      window.eval(engineSource());
+      runEngine();
     },
     /** Emit the mod's `teardown` message; nothing may be sent afterwards. */
     teardown() {
       tornDown = true;
       emit(TAG + SEP + 'teardown');
+    },
+    /** Close the UI extension port, raising `close`; nothing may be sent afterwards. */
+    closePort() {
+      tornDown = true;
+      emitClose();
     },
     /** Send one settings payload exactly as given (old protocol included). */
     pushSettings(payload) {

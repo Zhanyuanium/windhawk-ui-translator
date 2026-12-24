@@ -520,7 +520,12 @@ static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
       // parameter. The port has the same postMessage/message API as WebView2's
       // window.chrome.webview, and stays valid regardless of when the mod
       // loaded relative to the WebView2 environment.
-      if (typeof windhawkExtension !== 'undefined' && windhawkExtension) {
+      if (
+        typeof windhawkExtension !== 'undefined' &&
+        windhawkExtension &&
+        typeof windhawkExtension.postMessage === 'function' &&
+        typeof windhawkExtension.addEventListener === 'function'
+      ) {
         return windhawkExtension;
       }
     } catch (_) {
@@ -3858,6 +3863,7 @@ static constexpr wchar_t kP0Js[] = LR"WHTR_JS(
         state.closeListener = closeListener;
         state.connected = true;
       } catch (e) {
+        detachChannel();
         problem('message listener: ' + (e && e.message ? e.message : e));
         return false;
       }
@@ -6136,16 +6142,23 @@ using FnWhUiExtensionPostMessage = int (*)(unsigned long long extension,
                                            const wchar_t* message, size_t length);
 using FnWhUiExtensionUnregister = void (*)(unsigned long long extension);
 
+// Protocol rule: unknown kinds, malformed messages and oversized payloads are
+// logged once per session, not once per message.
+static std::atomic<bool> g_p1LogOversized{false};
+static std::atomic<bool> g_p1LogMalformed{false};
+static std::atomic<bool> g_p1LogUnknownKind{false};
+static std::atomic<bool> g_p1LogCachePutRejected{false};
+
 static std::atomic<bool> g_p1UiExtensionMode{false};
 static std::atomic<unsigned long long> g_p1UiExtensionId{0};
 static FnWhUiExtensionPostMessage g_p1WhUiExtensionPostMessage = nullptr;
 static FnWhUiExtensionUnregister g_p1WhUiExtensionUnregister = nullptr;
 static HANDLE g_p1ExtensionThread = nullptr;
-static HANDLE g_p1ExtensionReadyEvent = nullptr;
 static std::atomic<DWORD> g_p1ExtensionPumpThreadId{0};
 static std::atomic<bool> g_p1ExtensionPumpReady{false};
 
 static bool P1EnsureDispatchWindow();
+static void P1BlockUnload(const wchar_t* reason);
 
 static bool P1UsingUiExtension() {
     return g_p1UiExtensionMode.load(std::memory_order_acquire);
@@ -6183,8 +6196,21 @@ static void P1ExtensionMessageHandler(void* context,
                                       const wchar_t* message,
                                       size_t length) {
     (void)context;
-    (void)extension;
     if (!P1IsRunning() || !message) {
+        return;
+    }
+    // The first message can arrive before WhUiExtensionRegister returns;
+    // publish the id handed to the handler so replies go out immediately.
+    if (extension != 0) {
+        unsigned long long expected = 0;
+        g_p1UiExtensionId.compare_exchange_strong(
+            expected, extension, std::memory_order_acq_rel);
+    }
+    if (length > kP1MaxMessageChars) {
+        if (!g_p1LogOversized.exchange(true, std::memory_order_relaxed)) {
+            Wh_Log(L"[p1] message too large (%llu chars); ignored",
+                   static_cast<unsigned long long>(length));
+        }
         return;
     }
     HWND window = g_p1DispatchWindow.load(std::memory_order_acquire);
@@ -6201,14 +6227,15 @@ static void P1ExtensionMessageHandler(void* context,
     }
 }
 
-static DWORD WINAPI P1ExtensionPumpThreadProc(LPVOID) {
+static DWORD WINAPI P1ExtensionPumpThreadProc(LPVOID param) {
+    HANDLE readyEvent = reinterpret_cast<HANDLE>(param);
     DWORD threadId = GetCurrentThreadId();
     g_p1ExtensionPumpThreadId.store(threadId, std::memory_order_release);
     P1NoteUiThread();
     bool ready = P1EnsureDispatchWindow();
     g_p1ExtensionPumpReady.store(ready, std::memory_order_release);
-    if (g_p1ExtensionReadyEvent) {
-        SetEvent(g_p1ExtensionReadyEvent);
+    if (readyEvent) {
+        SetEvent(readyEvent);
     }
     if (!ready) {
         return 0;
@@ -6222,32 +6249,40 @@ static DWORD WINAPI P1ExtensionPumpThreadProc(LPVOID) {
 }
 
 static bool P1StartExtensionPump() {
-    g_p1ExtensionReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_p1ExtensionReadyEvent) {
+    HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!readyEvent) {
         Wh_Log(L"[p0] CreateEventW for the extension dispatch thread failed (%lu)",
                GetLastError());
         return false;
     }
     g_p1ExtensionPumpReady.store(false, std::memory_order_release);
+    g_p1ExtensionPumpThreadId.store(0, std::memory_order_release);
     g_p1ExtensionThread = CreateThread(nullptr, 0, &P1ExtensionPumpThreadProc,
-                                       nullptr, 0, nullptr);
+                                       readyEvent, 0, nullptr);
     if (!g_p1ExtensionThread) {
         Wh_Log(L"[p0] CreateThread for the extension dispatch thread failed (%lu)",
                GetLastError());
-        CloseHandle(g_p1ExtensionReadyEvent);
-        g_p1ExtensionReadyEvent = nullptr;
+        CloseHandle(readyEvent);
         return false;
     }
-    DWORD wait = WaitForSingleObject(g_p1ExtensionReadyEvent, 5000);
+    // Wait until the thread has finished initializing the dispatch window and
+    // signalled readyEvent, so the handle is never closed while still in use
+    // and no orphan pump thread can be left behind on a slow startup.
+    DWORD wait = WaitForSingleObject(readyEvent, INFINITE);
+    CloseHandle(readyEvent);
     if (wait != WAIT_OBJECT_0 ||
         !g_p1ExtensionPumpReady.load(std::memory_order_acquire)) {
         Wh_Log(L"[p0] the extension dispatch thread did not become ready (wait=%lu)",
                wait);
-        WaitForSingleObject(g_p1ExtensionThread, 5000);
+        DWORD join = WaitForSingleObject(g_p1ExtensionThread, INFINITE);
+        if (join != WAIT_OBJECT_0) {
+            Wh_Log(L"[p0] WaitForSingleObject(extension thread) failed (%lu, err=%lu)",
+                   join, GetLastError());
+            P1BlockUnload(
+                L"the failed extension dispatch thread could not be joined");
+        }
         CloseHandle(g_p1ExtensionThread);
         g_p1ExtensionThread = nullptr;
-        CloseHandle(g_p1ExtensionReadyEvent);
-        g_p1ExtensionReadyEvent = nullptr;
         DWORD expected = g_p1ExtensionPumpThreadId.load(std::memory_order_acquire);
         if (expected) {
             g_p1UiThreadId.compare_exchange_strong(expected, 0);
@@ -6261,29 +6296,43 @@ static bool P1StartExtensionPump() {
 // Tears the dispatch thread down after a failed registration, before any other
 // part of the mod could use it.
 static void P1AbortExtensionPump() {
+    g_p1Lifecycle.store(P1Lifecycle::Stopping, std::memory_order_release);
     HWND window = g_p1DispatchWindow.load(std::memory_order_acquire);
     if (window) {
-        g_p1Lifecycle.store(P1Lifecycle::Stopping, std::memory_order_release);
         SendMessageW(window, kP1MsgDestroyWindow, 0, 0);
     }
-    DWORD threadId = g_p1ExtensionPumpThreadId.load(std::memory_order_acquire);
-    if (threadId) {
-        PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+    if (!g_p1DestroyCompleted.load(std::memory_order_acquire)) {
+        DWORD threadId =
+            g_p1ExtensionPumpThreadId.load(std::memory_order_acquire);
+        if (threadId) {
+            PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+        }
     }
     if (g_p1ExtensionThread) {
-        WaitForSingleObject(g_p1ExtensionThread, 5000);
+        DWORD join = WaitForSingleObject(g_p1ExtensionThread, INFINITE);
+        if (join != WAIT_OBJECT_0) {
+            Wh_Log(L"[p0] WaitForSingleObject(extension thread) in abort failed "
+                   L"(%lu, err=%lu)",
+                   join, GetLastError());
+            P1BlockUnload(
+                L"the aborted extension dispatch thread could not be joined");
+        }
         CloseHandle(g_p1ExtensionThread);
         g_p1ExtensionThread = nullptr;
     }
-    if (g_p1ExtensionReadyEvent) {
-        CloseHandle(g_p1ExtensionReadyEvent);
-        g_p1ExtensionReadyEvent = nullptr;
-    }
-    DWORD expected = threadId;
+    DWORD expected = g_p1ExtensionPumpThreadId.load(std::memory_order_acquire);
     if (expected) {
         g_p1UiThreadId.compare_exchange_strong(expected, 0);
     }
     g_p1ExtensionPumpThreadId.store(0, std::memory_order_release);
+    if (!g_p1DestroyCompleted.load(std::memory_order_acquire) &&
+        g_p1DispatchClassRegistered.load(std::memory_order_acquire)) {
+        if (!g_modModule || !UnregisterClassW(kP1DispatchClass, g_modModule)) {
+            P1BlockUnload(
+                L"the aborted dispatch window class could not be unregistered");
+        }
+        g_p1DispatchClassRegistered.store(false, std::memory_order_release);
+    }
 }
 
 enum class P1ExtensionInit : int { NotAvailable, Started, Failed };
@@ -6303,19 +6352,28 @@ static P1ExtensionInit P1TryInitUiExtension() {
         return P1ExtensionInit::NotAvailable;
     }
     if (!P1StartExtensionPump()) {
-        return P1ExtensionInit::NotAvailable;
+        return P1ExtensionInit::Failed;
     }
+    // Publish the function pointers and mode before registering: Windhawk may
+    // invoke P1ExtensionMessageHandler before WhUiExtensionRegister returns,
+    // and the dispatch thread needs them ready to answer that first message.
+    g_p1WhUiExtensionPostMessage = postFn;
+    g_p1WhUiExtensionUnregister = unregisterFn;
+    g_p1UiExtensionId.store(0, std::memory_order_release);
+    g_p1UiExtensionMode.store(true, std::memory_order_release);
+
     unsigned long long id =
         registerFn(kP0Js, &P1ExtensionMessageHandler, nullptr);
     if (!id) {
         Wh_Log(L"[p0] WhUiExtensionRegister returned 0");
+        g_p1UiExtensionMode.store(false, std::memory_order_release);
+        g_p1UiExtensionId.store(0, std::memory_order_release);
         P1AbortExtensionPump();
+        g_p1WhUiExtensionPostMessage = nullptr;
+        g_p1WhUiExtensionUnregister = nullptr;
         return P1ExtensionInit::Failed;
     }
-    g_p1WhUiExtensionPostMessage = postFn;
-    g_p1WhUiExtensionUnregister = unregisterFn;
     g_p1UiExtensionId.store(id, std::memory_order_release);
-    g_p1UiExtensionMode.store(true, std::memory_order_release);
     Wh_Log(L"[p0] using the Windhawk UI extension channel (id=%llu); the "
            L"WebView2 environment hook is not installed",
            id);
@@ -6368,6 +6426,14 @@ static LRESULT CALLBACK P1DispatchWndProc(HWND hwnd,
                 // and post kP1MsgDrainReplies; a sent message can overtake that
                 // posted one, so drain once before the window goes away.
                 P1DrainRepliesOnUiThread(false);
+
+                // Drain any queued extension messages before destroying the
+                // window so their heap-allocated payloads do not leak.
+                MSG queued{};
+                while (PeekMessageW(&queued, hwnd, kP1MsgExtensionMessage,
+                                    kP1MsgExtensionMessage, PM_REMOVE)) {
+                    delete reinterpret_cast<std::wstring*>(queued.lParam);
+                }
 
                 bool destroyed = DestroyWindow(hwnd) != FALSE;
                 if (!destroyed) {
@@ -8227,13 +8293,6 @@ static void P1HandleJsLog(const std::wstring& text) {
     Wh_Log(L"[js] %s", line.c_str());
 }
 
-// Protocol rule: unknown kinds, malformed messages and oversized payloads are
-// logged once per session, not once per message.
-static std::atomic<bool> g_p1LogOversized{false};
-static std::atomic<bool> g_p1LogMalformed{false};
-static std::atomic<bool> g_p1LogUnknownKind{false};
-static std::atomic<bool> g_p1LogCachePutRejected{false};
-
 static void P1RejectHttp(void* webView,
                          unsigned long long id,
                          const wchar_t* reason,
@@ -9500,24 +9559,6 @@ BOOL Wh_ModInit() {
         Wh_Log(L"[p1] exception while reading settings at init");
     }
 
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    if (!kernel32) {
-        Wh_Log(L"[p0] kernel32.dll not found; aborting");
-        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        CloseHandle(g_p1TeardownEvent);
-        g_p1TeardownEvent = nullptr;
-        return FALSE;
-    }
-
-    FARPROC getProcAddress = GetProcAddress(kernel32, "GetProcAddress");
-    if (!getProcAddress) {
-        Wh_Log(L"[p0] GetProcAddress not found; aborting");
-        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
-        CloseHandle(g_p1TeardownEvent);
-        g_p1TeardownEvent = nullptr;
-        return FALSE;
-    }
-
     // Running is set before the transport starts: an environment creation
     // that races Wh_ModInit must see the mod as live, and the extension
     // dispatch thread needs the lifecycle for its dispatch window.
@@ -9540,6 +9581,24 @@ BOOL Wh_ModInit() {
     // Older Windhawk builds: fall back to the WebView2 environment hook. It
     // only sees environments created from here on; when the UI already had
     // one, the next UI process start catches its environment.
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel32) {
+        Wh_Log(L"[p0] kernel32.dll not found; aborting");
+        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
+        CloseHandle(g_p1TeardownEvent);
+        g_p1TeardownEvent = nullptr;
+        return FALSE;
+    }
+
+    FARPROC getProcAddress = GetProcAddress(kernel32, "GetProcAddress");
+    if (!getProcAddress) {
+        Wh_Log(L"[p0] GetProcAddress not found; aborting");
+        g_p1Lifecycle.store(P1Lifecycle::Stopped, std::memory_order_release);
+        CloseHandle(g_p1TeardownEvent);
+        g_p1TeardownEvent = nullptr;
+        return FALSE;
+    }
+
     if (!Wh_SetFunctionHook(reinterpret_cast<void*>(getProcAddress),
                             reinterpret_cast<void*>(&P0GetProcAddressHook),
                             reinterpret_cast<void**>(
@@ -9632,10 +9691,11 @@ void Wh_ModBeforeUninit() {
 
     if (P1UsingUiExtension()) {
         unsigned long long extensionId =
-            g_p1UiExtensionId.load(std::memory_order_acquire);
+            g_p1UiExtensionId.exchange(0, std::memory_order_acq_rel);
         if (extensionId && g_p1WhUiExtensionUnregister) {
             // Closing the port raises `close` in the page, which restores the
-            // translated DOM. Nothing the page posted can arrive afterwards.
+            // translated DOM. WhUiExtensionUnregister waits until any running
+            // handler returns, and nothing the page posts can arrive afterwards.
             Wh_Log(L"[p0] unregistering the UI extension channel (id=%llu)",
                    extensionId);
             g_p1WhUiExtensionUnregister(extensionId);
@@ -9653,14 +9713,17 @@ void Wh_ModBeforeUninit() {
 
     if (g_p1ExtensionThread) {
         // P1TeardownUiThread destroyed the dispatch window; the pump thread
-        // quits on the WM_QUIT its WndProc posted.
-        WaitForSingleObject(g_p1ExtensionThread, 5000);
+        // quits on the WM_QUIT its WndProc posted. Join with INFINITE so the
+        // image is never unloaded while the pump thread can still execute it.
+        DWORD join = WaitForSingleObject(g_p1ExtensionThread, INFINITE);
+        if (join != WAIT_OBJECT_0) {
+            Wh_Log(L"[p0] WaitForSingleObject(extension thread) failed (%lu, "
+                   L"err=%lu)",
+                   join, GetLastError());
+            P1BlockUnload(L"the extension dispatch thread could not be joined");
+        }
         CloseHandle(g_p1ExtensionThread);
         g_p1ExtensionThread = nullptr;
-    }
-    if (g_p1ExtensionReadyEvent) {
-        CloseHandle(g_p1ExtensionReadyEvent);
-        g_p1ExtensionReadyEvent = nullptr;
     }
 
     try {

@@ -102,6 +102,23 @@
 
   const CHANNEL = () => {
     try {
+      // When Windhawk runs this script as a UI extension (Windhawk 2.0.0-beta.1
+      // and newer), it passes the extension's port as the wrapper function's
+      // parameter. The port has the same postMessage/message API as WebView2's
+      // window.chrome.webview, and stays valid regardless of when the mod
+      // loaded relative to the WebView2 environment.
+      if (
+        typeof windhawkExtension !== 'undefined' &&
+        windhawkExtension &&
+        typeof windhawkExtension.postMessage === 'function' &&
+        typeof windhawkExtension.addEventListener === 'function'
+      ) {
+        return windhawkExtension;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    try {
       return (window.chrome && window.chrome.webview) || null;
     } catch (_) {
       return null;
@@ -189,6 +206,7 @@
     settingsTimer: 0,
     observer: null,
     messageListener: null,
+    closeListener: null,
     renderQueue: new Set(),
     renderScheduled: false,
     scanQueue: null,
@@ -3427,8 +3445,12 @@
         const listener = (e) => safe(() => onMessage(e), 'message');
         wv.addEventListener('message', listener);
         state.messageListener = listener;
+        const closeListener = () => safe(() => teardown(), 'close');
+        wv.addEventListener('close', closeListener);
+        state.closeListener = closeListener;
         state.connected = true;
       } catch (e) {
+        detachChannel();
         problem('message listener: ' + (e && e.message ? e.message : e));
         return false;
       }
@@ -3491,13 +3513,23 @@
 
   function detachChannel() {
     const wv = CHANNEL();
-    if (!wv || !state.messageListener) return;
-    try {
-      wv.removeEventListener('message', state.messageListener);
-    } catch (_) {
-      /* ignore */
+    if (!wv) return;
+    if (state.messageListener) {
+      try {
+        wv.removeEventListener('message', state.messageListener);
+      } catch (_) {
+        /* ignore */
+      }
+      state.messageListener = null;
     }
-    state.messageListener = null;
+    if (state.closeListener) {
+      try {
+        wv.removeEventListener('close', state.closeListener);
+      } catch (_) {
+        /* ignore */
+      }
+      state.closeListener = null;
+    }
   }
 
   // `teardown`: the mod is unloading. Run the disable path synchronously and
